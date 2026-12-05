@@ -92,30 +92,36 @@ function __chloeWire(Shell) {
     function readIndex() { var v = GM_getValue(INDEX_GM_KEY, null); if (!v) return []; try { var pa = JSON.parse(v) || []; return Array.isArray(pa) ? pa : []; } catch (e) { warnOnce('store:roster-index:' + pfx, 'store', 'roster index is corrupt, starting empty (' + ((e && e.message) || e) + ')'); return []; } }
     var s = {
       get: function (k) { return Promise.resolve().then(function () { var v = GM_getValue(NS + pfx + k, null); if (v == null) return null; try { return JSON.parse(v); } catch (e) { warnOnce('store:get:' + pfx + ':' + k, 'store', 'stored key is corrupt, treating as missing (' + ((e && e.message) || e) + ')'); return null; } }); },
-      set: function (k, v) { GM_setValue(NS + pfx + k, JSON.stringify(v)); return Promise.resolve(true); },
-      del: function (k) { GM_deleteValue(NS + pfx + k); return Promise.resolve(true); },
-      listIndex: function () { return Promise.resolve(readIndex()); },
+      set: function (k, v) { return Promise.resolve().then(function () { GM_setValue(NS + pfx + k, JSON.stringify(v)); return true; }); },
+      del: function (k) { return Promise.resolve().then(function () { GM_deleteValue(NS + pfx + k); return true; }); },
+      listIndex: function () { return Promise.resolve().then(function () { return readIndex(); }); },
       // setIndex: UNION write — merges the supplied array with whatever is currently in GM so
       // concurrent ensureIndexed/addToIndex calls from other paths are never clobbered.
       setIndex: function (arr) {
-        var cur = readIndex(); var merged = cur.slice(); var set = {};
-        cur.forEach(function (id) { set[id] = true; });
-        (arr || []).forEach(function (id) { if (id && !set[id]) { set[id] = true; merged.push(id); } });
-        GM_setValue(INDEX_GM_KEY, JSON.stringify(merged)); return Promise.resolve(true);
+        return Promise.resolve().then(function () {
+          var cur = readIndex(); var merged = cur.slice(); var set = {};
+          cur.forEach(function (id) { set[id] = true; });
+          (arr || []).forEach(function (id) { if (id && !set[id]) { set[id] = true; merged.push(id); } });
+          GM_setValue(INDEX_GM_KEY, JSON.stringify(merged)); return true;
+        });
       },
       // addToIndex: targeted add — only appends if not present; safe to call concurrently.
       addToIndex: function (id) {
-        if (!id) return Promise.resolve();
-        var cur = readIndex();
-        if (cur.indexOf(id) >= 0) return Promise.resolve();
-        cur.push(id); GM_setValue(INDEX_GM_KEY, JSON.stringify(cur)); return Promise.resolve(true);
+        return Promise.resolve().then(function () {
+          if (!id) return;
+          var cur = readIndex();
+          if (cur.indexOf(id) >= 0) return;
+          cur.push(id); GM_setValue(INDEX_GM_KEY, JSON.stringify(cur)); return true;
+        });
       },
       // removeFromIndex: targeted remove — reads live value at call time, drops only the one id.
       removeFromIndex: function (id) {
-        if (!id) return Promise.resolve();
-        var cur = readIndex(); var next = cur.filter(function (x) { return x !== id; });
-        if (next.length === cur.length) return Promise.resolve();   // wasn't there
-        GM_setValue(INDEX_GM_KEY, JSON.stringify(next)); return Promise.resolve(true);
+        return Promise.resolve().then(function () {
+          if (!id) return;
+          var cur = readIndex(); var next = cur.filter(function (x) { return x !== id; });
+          if (next.length === cur.length) return;   // wasn't there
+          GM_setValue(INDEX_GM_KEY, JSON.stringify(next)); return true;
+        });
       }
     };
     return s;
@@ -149,7 +155,7 @@ function __chloeWire(Shell) {
     return out;
   }
   function prefixFor(chId) { return chId === primaryChannel() ? '' : ('ch:' + chId + ':'); }
-  function chKeyOf(args) { var c = String((args && args.channelId) || '').trim(); var list = channelList(); return (c && list.indexOf(c) >= 0) ? c : (list[0] || ''); }
+  function chKeyOf(args) { var c = String((args && args.channelId) || '').trim(); var list = channelList(); if (!c) return (list[0] || ''); return (list.indexOf(c) >= 0) ? c : ''; }
   // Per-channel speak/read/remember gates (goldfish model): cfg key 'chanGate:<id>' holds ONLY
   // disabled gates, e.g. {speak:false}. Absent key/field = ON. Queen-side resolution; engines get
   // snapshots (chanSpeak/chanRead/chanRemember) at build + targeted updateConfig on change.
@@ -346,10 +352,12 @@ function __chloeWire(Shell) {
     else if (data && data[8] && data[8][0] && data[8][0][0]) src = data[8][0][0];
     return { text: out, src: src };
   }
-  // translate(text, target, source?) -> Promise<{text, src}>. ALWAYS resolves; never rejects.
+  // translate(text, target, source?) -> Promise<{text, src, failed}>. ALWAYS resolves; never rejects.
+  // failed:true means the transport failed and text is the ORIGINAL (fail-open) — callers
+  // that present translations as results must treat failed as "unavailable", not success.
   function translate(text, target, source) {
     var input = String(text == null ? '' : text);
-    if (!input.trim() || !target) return Promise.resolve({ text: input, src: source || null });
+    if (!input.trim() || !target) return Promise.resolve({ text: input, src: source || null, failed: false });
     var src = source || 'auto';
     var key = src + '|' + target + '|' + input;
     var hit = cacheGet(key); if (hit) return Promise.resolve(hit);
@@ -357,22 +365,22 @@ function __chloeWire(Shell) {
     var url = TRANSLATE_URL + '?client=gtx&sl=' + encodeURIComponent(src) + '&tl=' + encodeURIComponent(target) + '&dt=t&q=' + encodeURIComponent(prot.text);
     return new Promise(function (resolve) {
       var done = settleOnce(resolve);
-      var to = setTimeout(function () { trace('translate', 'timeout -> original text'); done({ text: input, src: src }); }, 6000);
+      var to = setTimeout(function () { trace('translate', 'timeout -> original text'); done({ text: input, src: src, failed: true }); }, 6000);
       try {
         GM_xmlhttpRequest({ method: 'GET', url: url, headers: { 'User-Agent': UA }, anonymous: true,
           onload: function (r) {
             clearTimeout(to);
             try {
-              if (r.status < 200 || r.status >= 300) { trace('translate', 'HTTP ' + r.status + ' -> original'); return done({ text: input, src: src }); }
+              if (r.status < 200 || r.status >= 300) { trace('translate', 'HTTP ' + r.status + ' -> original'); return done({ text: input, src: src, failed: true }); }
               var parsed = parseTranslateResponse(r.responseText);
               var restored = prot.restore(parsed.text) || input;
-              var val = { text: restored, src: parsed.src || src };
+              var val = { text: restored, src: parsed.src || src, failed: false };
               cachePut(key, val); done(val);
-            } catch (e) { trace('translate', 'parse failed -> original'); done({ text: input, src: src }); }
+            } catch (e) { trace('translate', 'parse failed -> original'); done({ text: input, src: src, failed: true }); }
           },
-          onerror: function () { clearTimeout(to); trace('translate', 'error -> original'); done({ text: input, src: src }); },
-          ontimeout: function () { clearTimeout(to); trace('translate', 'timeout -> original'); done({ text: input, src: src }); } });
-      } catch (e) { clearTimeout(to); done({ text: input, src: src }); }
+          onerror: function () { clearTimeout(to); trace('translate', 'error -> original'); done({ text: input, src: src, failed: true }); },
+          ontimeout: function () { clearTimeout(to); trace('translate', 'timeout -> original'); done({ text: input, src: src, failed: true }); } });
+      } catch (e) { clearTimeout(to); done({ text: input, src: src, failed: true }); }
     });
   }
 
@@ -496,12 +504,14 @@ function __chloeWire(Shell) {
       });
     }
     if (kind === 'country') {
-      return almanacJson('https://restcountries.com/v3.1/name/' + encodeURIComponent(q) + '?fields=name,capital,currencies,languages,region,subregion').then(function (j) {
-        var c = Array.isArray(j) && j[0];
-        if (!c) return aNo();
-        var langs = c.languages ? Object.keys(c.languages).map(function (k) { return c.languages[k]; }).join(', ') : '';
-        var curr = c.currencies ? Object.keys(c.currencies).map(function (k) { return c.currencies[k].name; }).join(', ') : '';
-        return aOk('Country - ' + ((c.name && c.name.common) || q) + ': ' + (c.subregion || c.region || '') + (c.capital ? ', capital ' + c.capital[0] : '') + (langs ? ', language ' + langs : '') + (curr ? ', currency ' + curr : '') + '.');
+      // v64: restcountries v3.1 is deprecated (returns success:false — see disproof sweep),
+      // and v5 needs an API key. Serve country blurbs from the Wikipedia summary API instead
+      // (same en.wikipedia.org host the search/fetch tools already use — no new permission).
+      return almanacJson('https://en.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(q)).then(function (j) {
+        if (!j || !j.extract) return aNo();
+        var title = j.title || q;
+        var desc = j.description ? ' (' + j.description + ')' : '';
+        return aOk('Country - ' + title + desc + ': ' + String(j.extract).replace(/\s+/g, ' ').trim().slice(0, 600));
       });
     }
     if (kind === 'onthisday') {
@@ -516,11 +526,16 @@ function __chloeWire(Shell) {
       });
     }
     if (kind === 'quote') {
-      var qu = (!q || /random/i.test(q)) ? 'https://api.quotable.io/quotes/random?limit=1' : 'https://api.quotable.io/search/quotes?limit=3&query=' + encodeURIComponent(q);
-      return almanacJson(qu).then(function (j) {
-        var arr = (j && j.results) || j;
-        if (!Array.isArray(arr) || !arr.length || !arr[0] || !arr[0].content) return aNo();
-        return aOk('Quote - "' + String(arr[0].content).slice(0, 400) + '" - ' + (arr[0].author || 'Unknown'));
+      // v64: api.quotable.io is dead (DNS fail — see disproof sweep). Serve random quotes
+      // from zenquotes.io (free, no key), with dummyjson as fallback. Both are random-only;
+      // a query filters nothing, so any non-empty query is accepted and noted honestly.
+      return almanacJson('https://zenquotes.io/api/random').then(function (j) {
+        var first = Array.isArray(j) && j[0];
+        if (first && first.q) return aOk('Quote - "' + String(first.q).slice(0, 400) + '" - ' + (first.a || 'Unknown'));
+        return almanacJson('https://dummyjson.com/quotes/random').then(function (d) {
+          if (d && d.quote) return aOk('Quote - "' + String(d.quote).slice(0, 400) + '" - ' + (d.author || 'Unknown'));
+          return aNo();
+        });
       });
     }
     if (kind === 'weather') {
@@ -537,8 +552,8 @@ function __chloeWire(Shell) {
     if (kind === 'translate') {
       var target = (extra || 'en').replace(/[^a-z-]/gi, '').slice(0, 10) || 'en';
       return translate(q, target).then(function (res) {
-        if (!res || !res.text) return aNo();
-        return aOk('Translation - "' + q.slice(0, 120) + '" = "' + String(res.text).slice(0, 300) + '"');
+        if (!res || !res.text || res.failed) return aNo('translation unavailable');
+        return aOk('Translation (' + target + ') - "' + q.slice(0, 120) + '" = "' + String(res.text).slice(0, 300) + '"');
       });
     }
     return Promise.resolve({ ok: false, reason: 'unknown lookup kind "' + kind + '" (define/synonym/rhyme/soundslike/country/onthisday/quote/weather/translate)' });
@@ -588,15 +603,16 @@ function __chloeWire(Shell) {
     s = s.replace(/[ \t\xa0]+/g, ' ').replace(/\n\s*\n\s*\n+/g, '\n\n').trim();
     return s.slice(0, 6000);
   }
-  // Fetch-allowlist (v0.90.19): the model may read Wikipedia articles only. A tight
-  // host list keeps prompt-injected URLs from becoming an open proxy / exfil channel.
-  var FETCH_HOSTS = { 'en.wikipedia.org': 1, 'wikipedia.org': 1, 'www.wikipedia.org': 1 };
+  // Fetch-allowlist (v0.90.19, widened v64): the model may read Wikipedia articles only —
+  // any *.wikipedia.org host (en, m, de, fr, ...). A tight host suffix keeps
+  // prompt-injected URLs from becoming an open proxy / exfil channel.
   // webFetch(url) -> Promise<{ ok:true, value:text } | { ok:false, reason }>. ALWAYS resolves.
   function webFetch(url) {
     var u = String(url == null ? '' : url).trim().slice(0, 500);
     var host = '';
     try { host = String(u.match(/^https?:\/\/([^\/:?#]+)/i)[1]).toLowerCase(); } catch (e) {}
-    if (!/^https?:\/\//i.test(u) || !FETCH_HOSTS[host]) return Promise.resolve({ ok: false, reason: 'fetch allowlist is Wikipedia only' });
+    var wikiOk = !!host && (host === 'wikipedia.org' || /\.wikipedia\.org$/.test(host));
+    if (!/^https?:\/\//i.test(u) || !wikiOk) return Promise.resolve({ ok: false, reason: 'fetch allowlist is Wikipedia only' });
     return new Promise(function (resolve) {
       var fdone = settleOnce(resolve);
       var fto = setTimeout(function () { log('[wire:fetch] timeout -> fail-open'); fdone({ ok: false, reason: 'timeout' }); }, 10000);
@@ -2057,7 +2073,10 @@ function __chloeWire(Shell) {
         if (mode !== 'locked' && mode !== 'normal' && mode !== 'open') return Promise.resolve({ ok: false, reason: 'mode must be locked|normal|open' });
         var emCh = chKeyOf(args);
         if (!emCh) return Promise.resolve({ ok: false, reason: 'no channel set' });
-        cfgSet('engageMode:' + emCh, mode); patchEngines({ engageMode: mode });
+        cfgSet('engageMode:' + emCh, mode);
+        // Targeted single-engine patch, NOT patchEngines: a broadcast would leak one
+        // channel's mode into every channel (channelLang/setThoughtsFeed precedent).
+        var __eM = engines[emCh]; if (__eM && typeof __eM.updateConfig === 'function') { try { __eM.updateConfig({ engageMode: mode }); } catch (eM) {} }
         return Promise.resolve({ ok: true, value: { engageMode: mode, channelId: emCh } });
       }
       case 'config.setChannelLang': {   // v0.90.21: per-channel reply default (null clears to English)
@@ -2356,7 +2375,7 @@ function __chloeWire(Shell) {
       case 'ring.get':        { var e4 = engineFor(args && args.channelId); if (!e4) return Promise.resolve({ ok: true, value: [] }); return e4.getSpeakerRing().then(function (r) { return { ok: true, value: r }; }); }
       case 'reset':           return resetState(true).then(function () { return { ok: true }; });
       case 'factory-reset':   return factoryReset();
-      case 'export-state':    return Promise.resolve({ ok: true, value: exportState() });
+      case 'export-state':    try { return Promise.resolve({ ok: true, value: exportState() }); } catch (eX) { return Promise.resolve({ ok: false, reason: 'export failed: ' + ((eX && eX.message) || eX) }); }
       case 'import-state':    return importState(args && args.data);
       // ---- T3 moderation: trusted (panel) actions + mod-list management ----
       case 'mod.action': {
@@ -2588,6 +2607,35 @@ function __chloeWire(Shell) {
         var eX = engineFor(args && args.channelId); if (!eX) return Promise.resolve({ ok: false, reason: 'no channel set' });
         if (typeof eX.actWhatIf !== 'function') return Promise.resolve({ ok: false, reason: 'what-if needs the latest engine — reload the panel and Stop+Start the bot' });
         return eX.actWhatIf(pW).then(function (r) { return { ok: r.ok !== false, value: r }; });
+      }
+      // ---- Skills v2 (bundle v63): panel = trusted mods, so run passes mod:true ----
+      case 'skills.list': {
+        var eSL = engineFor(args && args.channelId); if (!eSL) return Promise.resolve({ ok: false, reason: 'no channel set' });
+        if (typeof eSL.listSkillCatalog !== 'function') return Promise.resolve({ ok: false, reason: 'skills need the latest engine — reload the panel and Stop+Start the bot' });
+        return eSL.listSkillCatalog().then(function (cat) { return { ok: true, value: cat }; });
+      }
+      case 'skills.run': {
+        var eSR = engineFor(args && args.channelId); if (!eSR) return Promise.resolve({ ok: false, reason: 'no channel set' });
+        if (typeof eSR.runSkill !== 'function') return Promise.resolve({ ok: false, reason: 'skills need the latest engine — reload the panel and Stop+Start the bot' });
+        var sref = String((args && args.name) || '').trim();
+        if (!sref) return Promise.resolve({ ok: false, reason: 'a skill name is required' });
+        return eSR.runSkill(sref, String((args && args.input) || ''), { authorId: 'panel', authorName: 'panel', mod: true }).then(function (r) {
+          return r.ok ? { ok: true, value: { ack: r.ack } } : { ok: false, reason: r.reason };
+        });
+      }
+      case 'skill.add': {
+        var eSA = engineFor(args && args.channelId); if (!eSA) return Promise.resolve({ ok: false, reason: 'no channel set' });
+        if (typeof eSA.addSkill !== 'function') return Promise.resolve({ ok: false, reason: 'skills need the latest engine — reload the panel and Stop+Start the bot' });
+        return eSA.addSkill(String((args && args.name) || ''), String((args && args.triggers) || ''), String((args && args.text) || ''), 'panel').then(function (r) {
+          return r.ok ? { ok: true, value: r.value } : { ok: false, reason: r.reason };
+        });
+      }
+      case 'skill.drop': {
+        var eSD = engineFor(args && args.channelId); if (!eSD) return Promise.resolve({ ok: false, reason: 'no channel set' });
+        if (typeof eSD.dropSkill !== 'function') return Promise.resolve({ ok: false, reason: 'skills need the latest engine — reload the panel and Stop+Start the bot' });
+        return eSD.dropSkill(String((args && args.name) || '')).then(function (n) {
+          return n ? { ok: true, value: { dropped: n } } : { ok: false, reason: 'no skill with that name' };
+        });
       }
       // ---- A6/A7: undo + clearance ----------------------------------------------
       // Undo pops the channel stack engine-side; global side-effects (policy/grants/
@@ -2832,6 +2880,9 @@ function __chloeWire(Shell) {
           // NOTE: pending-reply/runlock/poll/procmode are operational, not memory — a reset must not
           // resurrect a reply, keep a dead run-lock, or leave a poll/mode behind. Memory keys
           // (consolidate/chansum/epi/affect/work/delib/goals/persona/ethereal) are intentionally kept.
+          // aipass: + thoughtcard:cmd/feed are intentionally kept too (F4 verdict): the ledger
+          // re-records on the next pass (a stale `!chloe timers` line until then is cosmetic) and
+          // kept card pointers avoid orphaning the live Discord card — dangle-safe anyway via 404→fresh.
           ['cursor:' + ch, 'roster:index', 'speaker:ring:' + ch, 'rhythm:' + ch, 'mood:' + ch,
            'intent:' + ch, 'reminders:' + ch, 'afk:' + ch, 'highlights:' + ch, 'reacttally:' + ch,
            'lull:' + ch, 'checkins:' + ch, 'beats:lastrun:' + ch, 'selfintents:' + ch, 'ownlines:' + ch, 'feedback:' + ch, 'todos:' + ch, 'skills:' + ch, 'arch:index:' + ch,
@@ -2848,6 +2899,10 @@ function __chloeWire(Shell) {
   }
   // ---- factory reset (wipes EVERYTHING including cfg, keeps token by default) ----------
   function factoryReset() {
+    // Capture the channel list BEFORE anything is wiped: the cfg wipe below removes
+    // channels/dmChannels/channelId, after which channelList() returns primary-only
+    // and non-primary per-channel keys would survive the reset (L2 wipe-ordering hole).
+    var frChannels = channelList();
     // First do the standard state reset (partitions, cursors, rings...)
     return resetState(true).then(function () {
       // Then wipe all cfg keys except the token (keeps the bot connected).
@@ -2864,11 +2919,11 @@ function __chloeWire(Shell) {
       GM_deleteValue(NS + 'seminject:map');
       GM_deleteValue(NS + 'deviceClock');
       GM_deleteValue(NS + 'blocklist');   // primary channel blocklist (prefix '')
-      // guildId: keys are per-channel — wipe them all via known channels
-      channelList().forEach(function (ch) { GM_deleteValue(NS + 'guildId:' + ch); });
+      // guildId: keys are per-channel — wipe them all via the captured pre-wipe list
+      frChannels.forEach(function (ch) { GM_deleteValue(NS + 'guildId:' + ch); });
       // Per-channel keys (v0.90.21 — same hole as export: exact-name lists can't enumerate
       // per-channel suffixes, so a reset left stale engageMode:<id> behind).
-      channelList().forEach(function (ch) { GM_deleteValue(NS + 'cfg:engageMode:' + ch); GM_deleteValue(NS + 'cfg:channelLang:' + ch); GM_deleteValue(NS + 'cfg:thoughtsFeed:' + ch); GM_deleteValue(NS + 'cfg:chanGate:' + ch); });
+      frChannels.forEach(function (ch) { GM_deleteValue(NS + 'cfg:engageMode:' + ch); GM_deleteValue(NS + 'cfg:channelLang:' + ch); GM_deleteValue(NS + 'cfg:thoughtsFeed:' + ch); GM_deleteValue(NS + 'cfg:chanGate:' + ch); });
       eachEngine(function (e) { e.stop(); }); engines = {}; lastPoll = null;
       bLog('[chloe] factory reset complete — all state and config cleared (token kept).');
       return { ok: true };
@@ -2926,14 +2981,21 @@ function __chloeWire(Shell) {
     channelList().forEach(function (ch) {
       var pfx = prefixFor(ch);
       var chData = {};
-      // roster index + all user partitions
-      var idx = []; try { var pj = JSON.parse(GM_getValue(NS + pfx + 'roster:index', '[]')) || []; idx = Array.isArray(pj) ? pj : []; } catch (e) {}
-      chData['roster:index'] = idx;
+      // roster index + all user partitions. The snapshot keeps the RAW stored value
+      // verbatim (canonical form is the JSON string the store wrote): parsing it into
+      // the snapshot meant an import wrote the array back raw, and the NEXT export
+      // misparsed it (JSON.parse coerces the array to a bare number string) — the
+      // roster silently emptied on every second backup cycle, orphaning user
+      // partitions. A copy is still parsed for partition enumeration only.
+      var rawRoster = null;
+      var idx = []; try { rawRoster = GM_getValue(NS + pfx + 'roster:index', null); var pj = JSON.parse(rawRoster === null ? '[]' : rawRoster) || []; idx = Array.isArray(pj) ? pj : []; } catch (e) {}
+      chData['roster:index'] = (rawRoster === null || rawRoster === undefined) ? idx : rawRoster;
       idx.forEach(function (id) { var v = GM_getValue(NS + pfx + 'u:' + id, null); if (v != null) chData['u:' + id] = v; });
-      // archive index + archive partitions
-      var archIdx = []; try { archIdx = JSON.parse(GM_getValue(NS + pfx + 'arch:index:' + ch, '[]')) || []; } catch (e) {}
+      // archive index + archive partitions (same verbatim rule as the roster index)
+      var rawArch = null;
+      var archIdx = []; try { rawArch = GM_getValue(NS + pfx + 'arch:index:' + ch, null); archIdx = JSON.parse(rawArch === null ? '[]' : rawArch) || []; if (!Array.isArray(archIdx)) archIdx = []; } catch (e) {}
       if (archIdx.length) {
-        chData['arch:index:' + ch] = archIdx;
+        chData['arch:index:' + ch] = (rawArch === null || rawArch === undefined) ? archIdx : rawArch;
         archIdx.forEach(function (id) { var v = GM_getValue(NS + pfx + 'arch:' + ch + ':u:' + id, null); if (v != null) chData['arch:' + ch + ':u:' + id] = v; });
       }
       // per-channel state keys
@@ -2941,7 +3003,7 @@ function __chloeWire(Shell) {
        'afk:'+ch,'highlights:'+ch,'reacttally:'+ch,'lull:'+ch,'checkins:'+ch,
        'beats:lastrun:'+ch,'modlog','chansum:'+ch,'epi:'+ch,'affect:'+ch,'work:'+ch,'news:'+ch,
        'delib:'+ch,'procmode:'+ch,'charmem','goals','consolidate:'+ch,'backfill:'+ch,'selfintents:'+ch,'ownlines:'+ch,'feedback:'+ch,'todos:'+ch,'skills:'+ch,
-       'games:'+ch,'wordle:'+ch,'wordlestats:'+ch,'actlog:'+ch
+       'games:'+ch,'wordle:'+ch,'wordlestats:'+ch,'actlog:'+ch,'aipass:'+ch,'thoughtcard:cmd','thoughtcard:feed'
       ].forEach(function (k) { var v = GM_getValue(NS + pfx + k, null); if (v != null) chData[k] = v; });
       channels[ch] = chData;
     });
@@ -2963,7 +3025,7 @@ function __chloeWire(Shell) {
     'afk:', 'highlights:', 'reacttally:', 'lull:', 'checkins:', 'beats:lastrun:', 'chansum:',
     'epi:', 'affect:', 'work:', 'delib:', 'procmode:', 'consolidate:', 'backfill:', 'news:',
     'selfintents:', 'ownlines:', 'feedback:', 'todos:', 'skills:',
-    'games:', 'wordle:', 'wordlestats:', 'actlog:'];
+    'games:', 'wordle:', 'wordlestats:', 'actlog:', 'aipass:', 'thoughtcard:'];
   function importKeyOk(k) {
     if (IMPORT_CH_EXACT.indexOf(k) >= 0) return true;
     for (var i = 0; i < IMPORT_CH_PREFIX.length; i++) { if (k.indexOf(IMPORT_CH_PREFIX[i]) === 0) return true; }
@@ -3041,7 +3103,15 @@ function __chloeWire(Shell) {
     Object.keys(chs).forEach(function (ch) {
       if (!/^\d+$/.test(ch) || !chs[ch] || typeof chs[ch] !== 'object') { dropped.push('ch:' + ch); return; }
       var clean = {};
-      Object.keys(chs[ch]).forEach(function (k) { if (importKeyOk(k)) clean[k] = chs[ch][k]; else dropped.push(ch + ':' + k); });
+      Object.keys(chs[ch]).forEach(function (k) {
+        if (!importKeyOk(k)) { dropped.push(ch + ':' + k); return; }
+        var cv = chs[ch][k];
+        // Canonical store form for the two index keys is the JSON string: older
+        // snapshots (and hand-made ones) may carry the parsed array instead, which
+        // the live store cannot read back — normalize on the way in.
+        if ((k === 'roster:index' || /^arch:index:\d+$/.test(k)) && Array.isArray(cv)) cv = JSON.stringify(cv);
+        clean[k] = cv;
+      });
       channels[ch] = clean;
     });
     return { cfg: cfg, topLevel: topLevel, channels: channels, dropped: dropped };
@@ -3102,7 +3172,7 @@ function __chloeWire(Shell) {
 
   // ---- import: restore a snapshot (merges cfg, restores channel data) -----------------
   function importState(data) {
-    if (!data || typeof data !== 'object') return Promise.resolve({ ok: false, reason: 'invalid backup data' });
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return Promise.resolve({ ok: false, reason: 'invalid backup data' });
     try {
       var clean = sanitizeImport(data);   // firewall: allowlisted keys, typed enums, no token
       var cur2 = {};

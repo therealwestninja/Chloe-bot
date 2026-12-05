@@ -159,7 +159,13 @@
         todo_done: { args: { index: 'int' }, required: ['index'] },
         todo_clear:{ args: {}, required: [] },
         almanac:   { args: { kind: 'str', query: 'str', extra: 'str' }, required: ['kind', 'query'] },
-        roll:      { args: { dice: 'str' }, required: ['dice'] }
+        roll:      { args: { dice: 'str' }, required: ['dice'] },
+        calc:      { args: { expr: 'str' }, required: ['expr'] },
+        catchup:   { args: {}, required: [] },
+        handoff:   { args: {}, required: [] },
+        find:      { args: { query: 'str' }, required: ['query'] },
+        todo_plan: { args: { text: 'str' }, required: ['text'] },
+        review:    { args: {}, required: [] }
       },
       jobMaxReminderMin: 1440,   // 24h cap on remindme
       reminderMaxPerUser: 5,     // how many pending reminders one person may hold
@@ -378,6 +384,8 @@
       goalsMax: 40,                 // bounded list; closed goals evicted oldest-first
       goalTextMax: 140,
       goalStaleMs: 2592000000,      // 30d untouched -> auto-dropped (goals fade if the world moves on)
+      skillStaleNeverFiredMs: 7776000000, // 90d: a custom skill added this long ago with no recorded firing is audit-flagged (note only — mods decide)
+      skillStaleIdleMs: 15552000000,      // 180d: a custom skill unfired this long is audit-flagged (note only — rarely-fired knowledge can still be precious)
       characterMemoryMax: 24,       // cap on respooled character self-memories
       // Idle consolidation (DESIGN-consolidation.md): the “sleep” pass — during genuine idle, tidy
       // memory. Structural dedup is pure local compute (every idle pass); semantic merge/contradiction
@@ -916,8 +924,10 @@
       var minutes = Number(opts && opts.minutes);
       if (!isFinite(minutes) || minutes < 1) return Promise.resolve({ ok: false, reason: 'minutes must be at least 1' });
       if (minutes > (cfg.jobMaxReminderMin || 1440)) return Promise.resolve({ ok: false, reason: 'reminders are capped at ' + (cfg.jobMaxReminderMin || 1440) + ' minutes' });
-      var text = String((opts && opts.text) || '').trim().slice(0, cfg.reminderTextMax);
-      if (!text) return Promise.resolve({ ok: false, reason: 'a reminder needs some text' });
+      var rawText = String((opts && opts.text) || '').trim();
+      if (!rawText) return Promise.resolve({ ok: false, reason: 'a reminder needs some text' });
+      if (rawText.length > (cfg.reminderTextMax || 280)) return Promise.resolve({ ok: false, reason: 'keep it to ' + (cfg.reminderTextMax || 280) + ' characters or fewer (it is ' + rawText.length + ')' });
+      var text = rawText.slice(0, cfg.reminderTextMax || 280);
       return getReminders().then(function (list) {
         if (list.length >= cfg.reminderMaxTotal) return { ok: false, reason: "i'm holding too many reminders right now \u2014 try again later" };
         var mine = list.filter(function (r) { return r.authorId === opts.authorId; });
@@ -938,29 +948,34 @@
       return getSelfIntents().then(function (list) {
         // de-dupe: don't stack multiple pending intents of the same kind+subject
         var subj = fields && fields.subject;
-        if (list.some(function (it) { return it.kind === kind && it.subject === subj; })) return null;
-        if (list.length >= (cfg.selfIntentMax || 8)) return null;   // bounded; silently drop rather than grow
+        if (list.some(function (it) { return it.kind === kind && it.subject === subj; })) { log('[chloe.intent] "' + kind + '"' + (subj ? ' re: ' + String(subj).slice(0, 40) : '') + ' already pending — not stacking'); return null; }
+        if (list.length >= (cfg.selfIntentMax || 8)) { log('[chloe.intent] at cap (' + list.length + '/' + (cfg.selfIntentMax || 8) + ') — dropping "' + kind + '"' + (subj ? ' re: ' + String(subj).slice(0, 40) : '')); return null; }   // bounded; drop loudly rather than grow silently
         var it = { id: 's' + clock.now().toString(36) + Math.floor(Math.random() * 1e4).toString(36), kind: kind, dueAt: clock.now() + Math.max(0, delayMs | 0), createdAt: clock.now() };
         if (fields) for (var k in fields) if (fields.hasOwnProperty(k)) it[k] = fields[k];
         list.push(it);
         return Promise.resolve(store.set(SELFINTENT_KEY, list)).then(function () { log('[chloe.intent] scheduled "' + kind + '"' + (subj ? ' re: ' + String(subj).slice(0, 40) : '') + ' in ' + Math.round((delayMs || 0) / 60000) + 'm'); return it; });
       });
     }
-    // Peek the earliest DUE intent of a kind (does not remove it).
+    // Peek the earliest DUE intent of a kind (does not remove it). Loud only when
+    // something is actually due — deliberateDue peeks every poll, so empty peeks
+    // stay silent by design.
     function dueSelfIntent(kind) {
       if (!cfg.deferredIntents) return Promise.resolve(null);
       return getSelfIntents().then(function (list) {
         var now = clock.now();
         var due = list.filter(function (it) { return it.kind === kind && it.dueAt <= now; });
         due.sort(function (a, b) { return a.dueAt - b.dueAt; });
-        return due[0] || null;
+        var it = due[0] || null;
+        if (it) log('[chloe.intent] "' + it.kind + '" due' + (it.subject ? ' re: ' + String(it.subject).slice(0, 40) : ''));
+        return it;
       });
     }
     function consumeSelfIntent(id) {
       return getSelfIntents().then(function (list) {
-        var keep = list.filter(function (it) { return it.id !== id; });
-        if (keep.length === list.length) return false;
-        return Promise.resolve(store.set(SELFINTENT_KEY, keep)).then(function () { return true; });
+        var hit = null;
+        var keep = list.filter(function (it) { if (it.id === id) { hit = it; return false; } return true; });
+        if (!hit) { log('[chloe.intent] consume missed — no pending intent ' + id); return false; }
+        return Promise.resolve(store.set(SELFINTENT_KEY, keep)).then(function () { log('[chloe.intent] consumed "' + hit.kind + '"' + (hit.subject ? ' re: ' + String(hit.subject).slice(0, 40) : '') + ' (one-shot)'); return true; });
       });
     }
 
@@ -979,12 +994,14 @@
     // person asks. Bounded per author + text cap, same manners as reminders.
     function getTodos() { return getStoredArray(TODO_KEY); }
     function addTodo(authorId, authorName, text) {
-      var clean = String(text || '').trim().slice(0, (cfg.todoTextMax || 140));
-      if (!clean) return Promise.resolve({ ok: false, reason: 'a todo needs some text' });
+      var parsed = parseTodoMarker(text);
+      if (!parsed.text) return Promise.resolve({ ok: false, reason: 'a todo needs some text' });
+      if (parsed.text.length > (cfg.todoTextMax || 140)) return Promise.resolve({ ok: false, reason: 'keep it to ' + (cfg.todoTextMax || 140) + ' characters or fewer (it is ' + parsed.text.length + ')' });
+      var clean = parsed.text.slice(0, (cfg.todoTextMax || 140));
       return getTodos().then(function (list) {
         var mine = list.filter(function (t) { return t.authorId === authorId; });
         if (mine.length >= (cfg.todoMaxPerUser || 20)) return { ok: false, reason: 'you have ' + mine.length + ' todos with me already — that is my limit per person' };
-        var it = { id: 't' + clock.now() + '_' + Math.floor(Math.random() * 1e6), authorId: authorId, authorName: authorName || '', text: clean, at: clock.now() };
+        var it = { id: 't' + clock.now() + '_' + Math.floor(Math.random() * 1e6), authorId: authorId, authorName: authorName || '', text: clean, at: clock.now(), status: (mine.length === 0 && !parsed.blocked) ? 'in_progress' : 'pending', blocked: parsed.blocked, after: [], waitNote: parsed.waitNote };
         list.push(it);
         return Promise.resolve(store.set(TODO_KEY, list)).then(function () { return { ok: true, value: it }; });
       });
@@ -999,8 +1016,25 @@
         if (!isFinite(n) || n < 1 || n > mine.length) return { ok: false, removed: 0, reason: mine.length ? ('pick a number 1-' + mine.length) : 'you have no todos' };
         var target = mine[n - 1], removed = null;
         var kept = list.filter(function (t) { if (!removed && t.id === target.id) { removed = t; return false; } return true; });
-        return Promise.resolve(store.set(TODO_KEY, kept)).then(function () { return { ok: true, removed: removed }; });
+        var advanced = advanceTodo(authorId, kept);
+        return Promise.resolve(store.set(TODO_KEY, kept)).then(function () { return { ok: true, removed: removed, advanced: advanced }; });
       });
+    }
+    // Follow-through: after a step is checked off, the oldest READY step becomes
+    // current automatically (blocked steps are skipped), so a plan keeps moving
+    // without re-asking. Mutates the passed list in place; returns the promoted
+    // item (or null when nothing ready).
+    function advanceTodo(authorId, list) {
+      var mine = list.filter(function (t) { return t.authorId === authorId; });
+      if (!mine.length) return null;
+      var cur = null;
+      mine.forEach(function (t) { if (!cur && todoStatusOf(t) === 'in_progress') cur = t; });
+      if (cur) return null;
+      var ready = mine.filter(function (t) { return !todoIsBlocked(t, list); });
+      var oldest = ready.slice().sort(function (a, b) { return (a.at || 0) - (b.at || 0); })[0];
+      if (!oldest) return null;
+      oldest.status = 'in_progress';
+      return oldest;
     }
     function clearTodos(authorId) {
       return getTodos().then(function (list) {
@@ -1009,22 +1043,128 @@
         return Promise.resolve(store.set(TODO_KEY, kept)).then(function () { return removed; });
       });
     }
+    // ---- todo_plan (rook todo_write adapted): replace the author's whole list with an
+    // ordered plan. First READY step is marked in_progress, the rest pending. Old records
+    // without a status read as pending, so this is backward compatible.
+    // Blocked-step convention (graphlib posture, no dep): a step line may carry a trailing
+    // marker `~after 1,2` (wait for those plan steps) or `~waiting <reason>` / `~blocked` /
+    // `~hold` / `~later` (manual hold until replanned). Stored as { blocked, after:[ids],
+    // waitNote }. Old rows lack the fields and are never blocked. ~after with no valid
+    // step number falls back to a manual hold (conservative: waits until replanned).
+    function todoStatusOf(t) { return (t && (t.status === 'in_progress' || t.status === 'completed')) ? t.status : 'pending'; }
+    function parseTodoMarker(raw) {
+      var s = String(raw || '').trim();
+      var m = s.match(/\s~(?:after\s+([\d,\s]+)|waiting|blocked|hold|later)\b\s*([\s\S]*)$/i);
+      if (!m) return { text: s, blocked: false, afterIdx: [], waitNote: '' };
+      var text = s.slice(0, m.index).trim() || s.trim();
+      var afterIdx = [];
+      if (m[1]) {
+        m[1].split(',').forEach(function (tok) {
+          var n = parseInt(String(tok).trim(), 10);
+          if (isFinite(n) && n >= 1 && n <= 20 && afterIdx.indexOf(n) < 0) afterIdx.push(n);
+        });
+      }
+      var note = String(m[2] || '').trim().slice(0, 60);
+      return { text: text, blocked: true, afterIdx: afterIdx, waitNote: note };
+    }
+    function todoIsBlocked(t, list) {
+      if (!t) return false;
+      if (Array.isArray(t.after) && t.after.length) {
+        if (!Array.isArray(list)) return true;
+        var ids = {};
+        list.forEach(function (x) { if (x && x.id) ids[x.id] = true; });
+        for (var i = 0; i < t.after.length; i++) if (ids[t.after[i]]) return true;
+        return false;
+      }
+      return !!t.blocked;
+    }
+    function todoMark(t, list) {
+      if (todoStatusOf(t) === 'in_progress') return '▶ ';
+      if (todoIsBlocked(t, list)) return '⏸ ';
+      return '';
+    }
+    function todoWaitSuffix(t, list) {
+      if (!t || !todoIsBlocked(t, list)) return '';
+      if (t.waitNote) return ' (~' + String(t.waitNote).slice(0, 60) + ')';
+      if (Array.isArray(t.after) && t.after.length) return ' (waits for an earlier step)';
+      return ' (waiting)';
+    }
+    // Ranked find helpers (orama posture, no dep): multi-term overlap + whole-phrase
+    // bonus, recency (higher `at`) breaks ties. Short queries (<3 chars) fall back to
+    // plain substring so "go"-style queries keep working.
+    function findTokens(q) { return String(q || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(function (w) { return w.length >= 3; }); }
+    function findScore(hay, tokens, ql) {
+      var h = String(hay || '').toLowerCase();
+      if (!h) return 0;
+      var s = 0, i;
+      for (i = 0; i < tokens.length; i++) if (h.indexOf(tokens[i]) >= 0) s++;
+      if (ql && ql.length >= 3 && h.indexOf(ql) >= 0) s += 1;
+      return s;
+    }
+    // Skill scope line (opencode permission posture, docs-only convention, no new
+    // machinery): a custom skill text may open with `scope: read-only` or
+    // `scope: task`. It changes no permissions — custom knowledge stays knowledge —
+    // it is a promise the model is asked to honor, surfaced in show/info/audit and
+    // stripped from the injected context so metadata never reads as knowledge.
+    function skillScope(raw) {
+      var t = String((raw && typeof raw === 'object' ? raw.text : raw) || '');
+      var m = t.match(/^\s*scope\s*:\s*(read-only|readonly|task)\b/i);
+      if (!m) return '';
+      var v = m[1].toLowerCase();
+      return v === 'readonly' ? 'read-only' : v;
+    }
+    function skillBody(raw) {
+      var t = String((raw && typeof raw === 'object' ? raw.text : raw) || '');
+      return t.replace(/^\s*scope\s*:\s*(read-only|readonly|task)\b[ \t]*\r?\n?/, '');
+    }
+    function planTodos(authorId, authorName, text) {
+      var rawSteps = String(text || '').split(/\r?\n/).map(function (s) { return s.trim().replace(/^(\d+[.)]\s*|[-*•]\s*|\[\s?\]\s*)/, ''); }).filter(Boolean).slice(0, 20);
+      if (!rawSteps.length) return Promise.resolve({ ok: false, reason: 'a plan needs at least one step (one per line)' });
+      var parsed = rawSteps.map(parseTodoMarker);
+      var empty = parsed.filter(function (s) { return !s.text; });
+      if (empty.length) return Promise.resolve({ ok: false, reason: 'a plan step needs some text before its ~marker' });
+      var bad = parsed.filter(function (s) { return s.text.length > (cfg.todoTextMax || 140); });
+      if (bad.length) return Promise.resolve({ ok: false, reason: 'keep each step to ' + (cfg.todoTextMax || 140) + ' characters or fewer' });
+      return getTodos().then(function (list) {
+        var kept = list.filter(function (t) { return t.authorId !== authorId; });
+        var now = clock.now();
+        parsed.forEach(function (s, k) {
+          kept.push({ id: 't' + now + '_' + Math.floor(Math.random() * 1e6) + '_' + k, authorId: authorId, authorName: authorName || '', text: s.text.slice(0, cfg.todoTextMax || 140), at: now, status: 'pending', blocked: s.blocked, after: [], waitNote: s.waitNote });
+        });
+        var fresh = kept.slice(kept.length - parsed.length);
+        fresh.forEach(function (rec, k) {
+          var idx = (parsed[k] && parsed[k].afterIdx) || [];
+          var ids = [];
+          idx.forEach(function (n) { if (n >= 1 && n <= fresh.length && fresh[n - 1] && fresh[n - 1] !== rec && fresh[n - 1].id) ids.push(fresh[n - 1].id); });
+          rec.after = ids;
+        });
+        var started = false;
+        fresh.forEach(function (rec) { if (!started && !todoIsBlocked(rec, kept)) { rec.status = 'in_progress'; started = true; } });
+        return Promise.resolve(store.set(TODO_KEY, kept)).then(function () { return { ok: true, count: parsed.length }; });
+      });
+    }
     // ---- skills (server knowledge packs, mod-managed, auto-injected on trigger match) ----
     // Entry: { id, name, triggers[], text, by, at }. Matched by the RECALL provider below;
     // managed by the `skill`/`skills` chat commands (mods only for writes).
-    function getSkills() { return getStoredArray(SKILL_KEY); }
+    function getSkills() { return getStoredArray(SKILL_KEY).then(function (list) { return (list || []).map(normalizeSkill); }); }
     function addSkill(name, triggers, text, by) {
-      var nm = String(name || '').trim().slice(0, 40);
-      var tx = String(text || '').trim().slice(0, 800);
-      var tr = String(triggers || '').toLowerCase().split(',').map(function (t) { return t.trim(); }).filter(Boolean).slice(0, 10);
-      if (!nm) return Promise.resolve({ ok: false, reason: 'a skill needs a name' });
-      if (!tr.length) return Promise.resolve({ ok: false, reason: 'give it trigger words (comma-separated)' });
-      if (!tx) return Promise.resolve({ ok: false, reason: 'a skill needs some text' });
+      var rawNm = String(name || '').trim();
+      var rawTx = String(text || '').trim();
+      var rawTr = String(triggers || '').toLowerCase().split(',').map(function (t) { return t.trim(); }).filter(Boolean);
+      if (!rawNm) return Promise.resolve({ ok: false, reason: 'a skill needs a name' });
+      if (rawNm.length > 40) return Promise.resolve({ ok: false, reason: 'keep the name to 40 characters or fewer (it is ' + rawNm.length + ')' });
+      if (!rawTr.length) return Promise.resolve({ ok: false, reason: 'give it trigger words (comma-separated)' });
+      if (rawTr.length > 10) return Promise.resolve({ ok: false, reason: 'at most 10 trigger words (it has ' + rawTr.length + ')' });
+      if (!rawTx) return Promise.resolve({ ok: false, reason: 'a skill needs some text' });
+      if (rawTx.length > 800) return Promise.resolve({ ok: false, reason: 'keep the knowledge to 800 characters or fewer (it is ' + rawTx.length + ')' });
+      var nm = rawNm.slice(0, 40);
+      var tx = rawTx.slice(0, 800);
+      var tr = rawTr.slice(0, 10);
       return getSkills().then(function (list) {
         var at = -1;
         list.forEach(function (s, k) { if (String(s.name || '').toLowerCase() === nm.toLowerCase()) at = k; });
         if (list.length >= 20 && at < 0) return { ok: false, reason: 'twenty skills is my limit' };
-        var rec = { id: 'k' + clock.now(), name: nm, triggers: tr, text: tx, by: by || '', at: clock.now() };
+        var rec = normalizeSkill({ id: nm, name: nm, triggers: tr, text: tx, by: by || '', at: clock.now(), kind: 'knowledge', section: 'Server knowledge', builtin: false });
         if (at >= 0) list[at] = rec; else list.push(rec);
         return Promise.resolve(store.set(SKILL_KEY, list)).then(function () { return { ok: true, value: rec, updated: at >= 0 }; });
       });
@@ -1035,6 +1175,406 @@
         var kept = list.filter(function (s) { return String(s.name || '').toLowerCase() !== nm; });
         var n = list.length - kept.length;
         return Promise.resolve(store.set(SKILL_KEY, kept)).then(function () { return n; });
+      });
+    }
+    // ---- skills v2: builtin task/review catalog (weld-mined shape, original content) ----
+    // Custom skills stay trigger-injected KNOWLEDGE (zero reply-path change — the
+    // RECALL provider below is untouched). Builtin skills are EXPLICIT: `skills run
+    // <name> [input]` executes a task (a safe jobVerb through the validated path)
+    // or a review (a bounded single-pass read-only inspector over engine state —
+    // never writes, never network, no AI loop). Review skills are Chloe's read-only
+    // "agents": they inspect and report, and cannot mutate anything.
+    function normalizeSkill(raw) {
+      var s = (raw && typeof raw === 'object') ? raw : {};
+      return { id: String(s.id || s.name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'skill',
+        name: String(s.name || '').slice(0, 40), triggers: Array.isArray(s.triggers) ? s.triggers.slice(0, 10) : [],
+        text: String(s.text || '').slice(0, 800), by: String(s.by || ''), at: Number(s.at) || 0, lastFiredAt: Number(s.lastFiredAt) || 0,
+        kind: (s.kind === 'task' || s.kind === 'review') ? s.kind : 'knowledge',
+        section: String(s.section || 'Server knowledge'), builtin: !!s.builtin, scope: skillScope(s.text || '') };
+    }
+    function skillRefNorm(s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
+    function matchSkillRef(list, ref) {
+      var want = skillRefNorm(ref);
+      if (!want) return null;
+      var i, s, hit = null;
+      for (i = 0; i < list.length; i++) { s = list[i]; if (skillRefNorm(s.id) === want || skillRefNorm(s.name) === want) { hit = s; break; } }
+      if (!hit) for (i = 0; i < list.length; i++) { s = list[i]; if (skillRefNorm(s.name).indexOf(want) === 0 || skillRefNorm(s.id).indexOf(want) === 0) { hit = s; break; } }
+      return hit;
+    }
+    function skillAge(ts) { var d = Math.max(0, clock.now() - (Number(ts) || 0)); return d < 3600000 ? Math.max(1, Math.round(d / 60000)) + 'm' : (d < 86400000 ? Math.round(d / 3600000) + 'h' : Math.round(d / 86400000) + 'd'); }
+    // Stamp a custom skill's lastFiredAt when the RECALL provider injects it (Nc forgetting rule:
+    // firing is the only evidence a knowledge pack still earns its keep). Fail-open by contract:
+    // resolves false (never throws) when nothing matches; the provider falls back to plain text.
+    function noteSkillFired(name) {
+      if (!String(name || '').trim()) return Promise.resolve(false);
+      return getStoredArray(SKILL_KEY).then(function (raw) {
+        var list = Array.isArray(raw) ? raw : [];
+        var want = matchSkillRef(list.map(function (r) { return normalizeSkill(r); }), name);
+        if (!want) return false;
+        var changed = false;
+        list.forEach(function (r) { if (r && typeof r === 'object' && normalizeSkill(r).id === want.id) { r.lastFiredAt = clock.now(); changed = true; } });
+        if (!changed) return false;
+        return Promise.resolve(store.set(SKILL_KEY, list)).then(function () { return true; });
+      });
+    }
+    // Pure audit over CUSTOM skill records (shared by `skill audit` + bug-hunt).
+    // Read-only: inspects the list, writes nothing.
+    function auditSkillsDetailed(custom) {
+      var findings = [], warns = 0, notes = 0;
+      function rep(level, msg) { findings.push({ level: level, msg: msg }); if (level === 'warn') warns++; else notes++; }
+      var seen = {};
+      (custom || []).forEach(function (raw) {
+        var s = normalizeSkill(raw);
+        var nm = s.name.toLowerCase();
+        if (!s.name) rep('warn', 'a skill has no name — it can never be shown or dropped');
+        else if (seen[nm]) rep('warn', 'duplicate skill name "' + s.name + '" — show/drop hits the first only');
+        else seen[nm] = true;
+        if (!s.triggers.length) rep('warn', '"' + (s.name || '?') + '" has no trigger words — it can never auto-fire');
+        s.triggers.forEach(function (t) {
+          if (String(t).replace(/[^a-z0-9]/ig, '').length < 3) rep('note', '"' + s.name + '": trigger "' + t + '" is very short — may fire on noise');
+          if (!/[a-z0-9]/i.test(String(t))) rep('warn', '"' + s.name + '": trigger "' + t + '" has no letters or digits — it matches nothing');
+        });
+        if (String(s.text).length > 800) rep('note', '"' + s.name + '" text is over the 800-char cap (legacy record — edit to trim it)');
+        if (/^\s*scope\s*:/i.test(String(s.text || '')) && !skillScope(s.text)) rep('note', '"' + s.name + '" has unknown scope "' + String(s.text).split('\n')[0].slice(0, 40) + '" — use scope: read-only or scope: task (first line, or drop it)');
+      });
+      var trigOwner = {};
+      (custom || []).forEach(function (raw) {
+        var s = normalizeSkill(raw);
+        s.triggers.forEach(function (t) {
+          var k = skillRefNorm(t);
+          if (!k) return;
+          if (trigOwner[k] && trigOwner[k] !== s.name) rep('note', 'trigger "' + t + '" is shared by "' + trigOwner[k] + '" and "' + s.name + '" — top match wins');
+          else if (!trigOwner[k]) trigOwner[k] = s.name;
+        });
+      });
+      var nowMs = clock.now();
+      (custom || []).forEach(function (raw) {
+        var s = normalizeSkill(raw);
+        if (!s.name) return;
+        var fired = Number(s.lastFiredAt) || 0;
+        if (!fired && (s.at || 0) > 0 && (nowMs - s.at) > (cfg.skillStaleNeverFiredMs || 7776000000))
+          rep('note', '"' + s.name + '" has no recorded firing (added ' + skillAge(s.at) + ' ago) — drop it if the need never comes (skill drop ' + s.name + ')');
+        else if (fired && (nowMs - fired) > (cfg.skillStaleIdleMs || 15552000000))
+          rep('note', '"' + s.name + '" went quiet: last fired ' + skillAge(fired) + ' ago — still needed? (skill drop ' + s.name + ')');
+      });
+      if ((custom || []).length >= 15) rep('note', (custom || []).length + ' custom skills stored (cap is 20) — near the limit');
+      return { findings: findings, warns: warns, notes: notes, count: (custom || []).length };
+    }
+    // Builtin skill catalog: original Chloe skills in weld's library shape
+    // (sections + Review-only vs task + usage). Tasks run safe jobVerbs through the
+    // validated parseJob path; reviews are read-only inspectors (never store.set,
+    // never network, never AI) — bounded single-pass, fail-open.
+    var BUILTIN_SKILLS = [
+      { id: 'recap', name: 'Recap', section: 'Channel work', kind: 'task',
+        desc: 'Summarize the recent channel window (same engine as the rolling summary).',
+        usage: 'skills run recap [lines]', run: function (input, who) {
+          var n = parseInt(String(input || '').trim(), 10);
+          if (isFinite(n) && n > 0) return executeJob('summarize', { lines: Math.min(n, 100) }, who);
+          return executeJob('recap', {}, who);
+        } },
+      { id: 'research', name: 'Research', section: 'Channel work', kind: 'task',
+        desc: 'Look something up (search first; open the promising result with Read). Never fabricates — says so when it finds nothing.',
+        usage: 'skills run research <query>', run: function (input, who) {
+          var q = String(input || '').trim().slice(0, 300);
+          if (!q) return Promise.resolve({ ok: false, reason: 'usage: skills run research <query>' });
+          return executeJob('search', { query: q }, who);
+        } },
+      { id: 'read', name: 'Read', section: 'Channel work', kind: 'task',
+        desc: 'Read a page back into the reply (Wikipedia hosts only — same allowlist as fetch).',
+        usage: 'skills run read <url>', run: function (input, who) {
+          var u = String(input || '').trim().slice(0, 500);
+          if (!u) return Promise.resolve({ ok: false, reason: 'usage: skills run read <url>' });
+          return executeJob('fetch', { url: u }, who);
+        } },
+      { id: 'calc', name: 'Calc', section: 'Channel work', kind: 'task',
+        desc: 'Exact math without guessing: arithmetic, powers, trig in degrees, logs — deterministic, no AI involved.',
+        usage: 'skills run calc <expression>', run: function (input, who) {
+          var e = String(input || '').trim();
+          if (!e) return Promise.resolve({ ok: false, reason: 'usage: skills run calc <expression> (e.g. 2*(3+4)^2; trig in degrees)' });
+          return executeJob('calc', { expr: e }, who);
+        } },
+      { id: 'roll', name: 'Roll', section: 'Channel work', kind: 'task',
+        desc: 'Roll dice (d20, 2d6+3, 4d8 — capped, shows the breakdown).',
+        usage: 'skills run roll <dice>', run: function (input, who) {
+          var d = String(input || '').trim();
+          if (!d) return Promise.resolve({ ok: false, reason: 'usage: skills run roll <dice> (e.g. 2d6+3)' });
+          return executeJob('roll', { dice: d }, who);
+        } },
+      { id: 'almanac', name: 'Almanac', section: 'Channel work', kind: 'task',
+        desc: 'Word and world lookups: define, synonym, rhyme, country, quote, weather, translate and more.',
+        usage: 'skills run almanac <kind> [target] <query> (quote/onthisday need no query; translate takes a target language first)', run: function (input, who) {
+          var parts = String(input || '').trim().split(/\s+/).filter(Boolean);
+          var kind = (parts.shift() || '').toLowerCase();
+          if (!kind) return Promise.resolve({ ok: false, reason: 'usage: skills run almanac <kind> [target] <query>' });
+          // quote/onthisday work with no query (random quote / today); the model path already allows this.
+          if ((kind === 'quote' || kind === 'onthisday') && !parts.length) return executeJob('almanac', { kind: kind, query: '' }, who);
+          // translate takes an optional target language first: `translate es hello` or `translate hello`.
+          if (kind === 'translate' && parts.length >= 2 && /^[a-z]{2}(-[a-z]{2})?$/i.test(parts[0])) {
+            var target = parts.shift().toLowerCase();
+            return executeJob('almanac', { kind: kind, query: parts.join(' '), extra: target }, who);
+          }
+          var q = parts.join(' ');
+          if (!q) return Promise.resolve({ ok: false, reason: 'usage: skills run almanac <kind> [target] <query>' });
+          return executeJob('almanac', { kind: kind, query: q }, who);
+        } },
+      { id: 'todo-pack', name: 'Todo pack', section: 'Channel work', kind: 'task',
+        desc: 'Work a personal todo list: add, list, check off, clear. Add ~after N or ~waiting to hold a step.',
+        usage: 'skills run todo-pack <add <text> | list | done <n> | clear> (add accepts trailing ~after 1,2 or ~waiting <reason>)', run: function (input, who) {
+          var raw = String(input || '').trim();
+          var m = raw.match(/^(add|list|done|clear)\b\s*([\s\S]*)$/i);
+          if (!m) return Promise.resolve({ ok: false, reason: 'usage: skills run todo-pack <add <text> | list | done <n> | clear>' });
+          var op = m[1].toLowerCase(), rest = (m[2] || '').trim();
+          if (op === 'add') return executeJob('todo_add', { text: rest }, who);
+          if (op === 'list') return executeJob('todo_list', {}, who);
+          if (op === 'done') return executeJob('todo_done', { index: parseInt(rest, 10) }, who);
+          return executeJob('todo_clear', {}, who);
+        } },
+      { id: 'remind', name: 'Remind', section: 'Channel work', kind: 'task',
+        desc: 'Set a reminder that fires back into the channel (or DM). List or clear your pending ones.',
+        usage: 'skills run remind <minutes> <text> | list | clear', run: function (input, who) {          var raw = String(input || '').trim();
+          if (/^list\b/i.test(raw)) {
+            return listReminders(who && who.authorId).then(function (mine) {
+              if (!mine.length) return { ack: 'you have no pending reminders' };
+              return { ack: 'your reminders:\n' + mine.slice(0, 20).map(function (r, k) { return (k + 1) + '. in ' + Math.max(1, Math.round((r.fireAt - clock.now()) / 60000)) + 'm: ' + String(r.text).slice(0, 80); }).join('\n') };
+            });
+          }
+          if (/^clear\b/i.test(raw)) {
+            return clearReminders(who && who.authorId).then(function (n) { return { ack: n ? ('cleared ' + n + ' reminder' + (n === 1 ? '' : 's')) : 'you had no pending reminders' }; });
+          }
+          var m = raw.match(/^(-?\d+)\s+([\s\S]+)$/);
+          if (!m) return Promise.resolve({ ok: false, reason: 'usage: skills run remind <minutes> <text> | list | clear' });
+          return executeJob('remindme', { minutes: parseInt(m[1], 10), text: m[2] }, who);
+        } },
+      { id: 'catchup', name: 'Catchup', section: 'Channel work', kind: 'task',
+        desc: 'Where things stand: recent thread plus your open todos, reminders, and goals, with the next step. Follow-up without re-asking.',
+        usage: 'skills run catchup', run: function (input, who) {
+          return executeJob('catchup', {}, who);
+        } },
+      { id: 'handoff', name: 'Handoff', section: 'Channel work', kind: 'task',
+        desc: 'Pack the thread into a portable block (goal, decided, open, next step) — pick it up cold later or elsewhere.',
+        usage: 'skills run handoff', run: function (input, who) {
+          return executeJob('handoff', {}, who);
+        } },
+      { id: 'find', name: 'Find', section: 'Channel work', kind: 'task',
+        desc: 'Search your todos, goals, skills, and channel memory across all your words, best matches first. Read-only; reports where each hit came from.',
+        usage: 'skills run find <words>', run: function (input, who) {
+          var q = String(input || '').trim().slice(0, 200);
+          if (!q) return Promise.resolve({ ok: false, reason: 'usage: skills run find <words>' });
+          return executeJob('find', { query: q }, who);
+        } },
+      { id: 'plan', name: 'Plan', section: 'Channel work', kind: 'task',
+        desc: 'Turn a multi-step task into an ordered todo plan (one step per line, first ready step starts now). Mark waits with ~after N or ~waiting.',
+        usage: 'skills run plan <step 1 line>;<step 2 line>[;...] (or newline-separated; a step may end with ~after 1,2 or ~waiting <reason>)', run: function (input, who) {
+          var raw = String(input || '').trim();
+          if (!raw) return Promise.resolve({ ok: false, reason: 'usage: skills run plan <step 1>; <step 2>[; ...]' });
+          var text = raw.split(';').join('\n');
+          return executeJob('todo_plan', { text: text }, who);
+        } },
+      { id: 'review', name: 'Review', section: 'Channel work', kind: 'task',
+        desc: 'Look over your open work together: todos, reminders, goals, and what is remembered — with ages and the next step. Changes nothing.',
+        usage: 'skills run review', run: function (input, who) {
+          return executeJob('review', {}, who);
+        } },
+      { id: 'bug-hunt', name: 'Bug hunt', section: 'Review and safety', kind: 'review', modOnly: true,
+        desc: 'Review-only sweep: skill records, job verbs, feeds, caps, games registry, held output. Never changes anything.',
+        usage: 'skills run bug-hunt', run: function (input, who) {
+          return getSkills().then(function (custom) {
+            var rep = auditSkillsDetailed(custom);
+            var out = [];
+            rep.findings.forEach(function (f) { out.push((f.level === 'warn' ? 'WARN ' : 'note ') + f.msg); });
+            var verbs = Object.keys(cfg.jobVerbs || {});
+            ['summarize', 'recap', 'remindme', 'roster', 'search', 'fetch', 'time', 'roll', 'calc', 'todo_add', 'todo_list', 'todo_done', 'todo_clear', 'todo_plan', 'almanac', 'catchup', 'handoff', 'find', 'review'].forEach(function (v) {
+              if (verbs.indexOf(v) < 0) { out.push('WARN job verb "' + v + '" is missing — the model and do-path cannot run it'); rep.warns++; }
+            });
+            var feeds = (typeof newsFeedsForHere === 'function') ? newsFeedsForHere() : [];
+            if (!feeds.length) out.push('note no news feeds configured for here — news stays idle');
+            else feeds.forEach(function (f) { if (!f.channelId) out.push('note feed "' + (f.name || f.id) + '" is dormant (no Posts-to channel)'); });
+            if (typeof ChloeGames === 'undefined') out.push('note games registry not loaded — game/wordle verbs will answer "needs latest engine"');
+            return getPendingAct().then(function (pend) {
+              if (pend.length) out.push('note ' + pend.length + ' proactive output held for approval (!chloe approvals)');
+              if (!out.length) return { ok: true, ack: 'bug-hunt: clean — ' + custom.length + ' custom skill(s), ' + verbs.length + ' job verbs, ' + feeds.length + ' feed(s), nothing held' };
+              var w = 0, n = 0;
+              out.forEach(function (l) { if (l.indexOf('WARN ') === 0) w++; else n++; });
+              return { ok: true, ack: 'bug-hunt (' + w + ' warn, ' + n + ' note):\n' + clipLines(out.join('\n'), 1500) };
+            });
+          });
+        } },
+      { id: 'improve', name: 'Improve', section: 'Review and safety', kind: 'review', modOnly: true,
+        desc: 'Ranked, concrete suggestions from live state (unused capacity, dormant lanes). Never changes anything.',
+        usage: 'skills run improve', run: function (input, who) {
+          return getSkills().then(function (custom) {
+            var sug = [];
+            if (!custom.length) sug.push('1. teach it server knowledge: !chloe skill add <name> | <trigger words> | <the knowledge itself>');
+            if (!cfg.toolsEnabled) sug.push((sug.length + 1) + '. turn on agentic tools (!chloe tools on) so it can reach for search/lookup/dice itself mid-reply');
+            var feeds = (typeof newsFeedsForHere === 'function') ? newsFeedsForHere() : [];
+            if (!feeds.length) sug.push((sug.length + 1) + '. add a news source in Setup so this channel gets hourly headline rollups');
+            if (!cfg.beats || !cfg.beats.length) sug.push((sug.length + 1) + '. schedule a beat (Behavior) for light time-based presence — only fires when the room is active');
+            if (!sug.length) return { ok: true, ack: 'improve: nothing obvious — skills stored, tools on, feeds and beats live' };
+            return { ok: true, ack: 'improve — highest value first:\n' + sug.join('\n') };
+          });
+        } },
+      { id: 'plan-feature', name: 'Plan feature', section: 'Review and safety', kind: 'review',
+        desc: 'Draft an ordered build plan for a feature against the real engine shape (plan only — implements nothing).',
+        usage: 'skills run plan-feature <what you want>', run: function (input, who) {
+          var want = String(input || '').trim().slice(0, 300);
+          if (!want) return Promise.resolve({ ok: false, reason: 'usage: skills run plan-feature <what you want>' });
+          var verbs = (COMMANDS || []).map(function (c) { return c.verb; }).filter(Boolean).slice(0, 60).join(', ');
+          return Promise.resolve({ ok: true, ack: 'plan for "' + want + '":\n' +
+            '1. reply surface — COMMANDS verb in engine.js (modOnly? cooldown? help line; help embed chunks at 900 chars)\n' +
+            '2. state — store.get/set key + wiring BACKUP/export/import/reset lists if it must survive restart\n' +
+            '3. live update — LIVE_PATCHABLE + dispatch case in wiring.js if the panel must push it without restart\n' +
+            '4. panel — tile in index.html (parser-safe: no template literals, textContent writes) + probe in src/tests/\n' +
+            '5. prove — headless e2e vs the real bundle first (failing-first), then panel probes, then preview console-clean\n' +
+            '6. ship — ENGINE_BUNDLE_VERSION bump + rebuild + change.log + scope note\n' +
+            'existing verbs include: ' + verbs.slice(0, 500) });
+        } },
+      { id: 'verify', name: 'Verify', section: 'Review and safety', kind: 'review', modOnly: true,
+        desc: 'Pre-ship checklist: recent gate decisions, held output, undo top, stuck locks. Never changes anything.',
+        usage: 'skills run verify', run: function (input, who) {
+          return getPendingAct().then(function (pend) {
+            return getActLog().then(function (alog) {
+              return Promise.resolve(typeof peekUndo === 'function' ? peekUndo() : null).then(function (top) {
+                var locks = (typeof stuckInfo === 'function') ? stuckInfo() : null;
+                var tail = (alog || []).slice(-5).map(function (e) { return (e.class || '?') + '=' + (e.verdict || '?') + ' (' + (e.why || 'n/a') + ')'; });
+                var heldAge = '';
+                if (pend.length) {
+                  var oldest = pend.slice().sort(function (a, b) { return (a.at || 0) - (b.at || 0); })[0];
+                  if (oldest && oldest.at) heldAge = ' (oldest ' + skillAge(oldest.at) + ' old)';
+                }
+                var undoAge = (top && top.at) ? ' (' + skillAge(top.at) + ' old)' : '';
+                var lines = ['verify checklist:',
+                  '- held for approval: ' + (pend.length ? pend.length + ' (!chloe approvals)' + heldAge : 'none'),
+                  '- last decisions: ' + (tail.length ? tail.join(' | ') : 'none yet'),
+                  '- undo top: ' + (top && (top.summary || top.kind) ? (top.summary || top.kind) + undoAge : 'stack empty'),
+                  '- locks: ' + (locks ? ('replying=' + !!locks.replying + ' painting=' + !!locks.painting + ' queuedAuthors=' + (locks.queuedAuthors || 0)) : 'unknown (old engine)')];
+                return { ok: true, ack: lines.join('\n') };
+              });
+            });
+          });
+        } }
+    ];
+    function builtinSkillMeta() {
+      return BUILTIN_SKILLS.map(function (b) { return { id: b.id, name: b.name, section: b.section, kind: b.kind, desc: b.desc, usage: b.usage, modOnly: !!b.modOnly }; });
+    }
+    function findBuiltin(ref) { return matchSkillRef(BUILTIN_SKILLS, ref); }
+    function listSkillCatalog() {
+      return getSkills().then(function (custom) {
+        return { custom: custom, builtin: builtinSkillMeta() };
+      });
+    }
+    // Local dice (ported from the wiring pure of the same name — the engine must stay
+    // self-contained: executeJob's roll branch runs inside this closure, where the
+    // wiring copy is out of scope. Same grammar and caps: NdS[+-M], 100 dice, d1000).
+    function rollDice(spec) {
+      var m = String(spec == null ? '' : spec).trim().match(/^(\d{1,3})?d(\d{1,4})([+-]\d{1,5})?$/i);
+      if (!m) return { ok: false, reason: 'roll dice like 2d6+3, d20, or 4d8' };
+      var n = Math.min(100, Math.max(1, parseInt(m[1] || '1', 10)));
+      var sides = Math.min(1000, Math.max(2, parseInt(m[2], 10)));
+      var mod = m[3] ? parseInt(m[3], 10) : 0;
+      var rolls = [], total = 0, k;
+      for (k = 0; k < n; k++) { var r = 1 + Math.floor(Math.random() * sides); rolls.push(r); total += r; }
+      total += mod;
+      var mtxt = mod ? (mod > 0 ? '+' + mod : '' + mod) : '';
+      var detail = n <= 12 ? (' [' + rolls.join('+') + ']' + mtxt) : ' (' + n + 'd' + sides + mtxt + ')';
+      return { ok: true, total: total, rolls: rolls, detail: detail };
+    }
+    // Deterministic chat calculator (no AI, no network, no eval): recursive-descent over
+    // numbers, +-*/%^, parens, constants (pi/e/tau) and single-arg functions. Trig in DEGREES
+    // (chat convention, documented in help/usage). Model- and human-supplied strings parse as
+    // pure syntax — eval/Function are never used anywhere in this file. Returns {ok, value}
+    // or {ok:false, reason} (always-resolves: callers surface reason as text, never throw).
+    function calcFunc(name, x) {
+      var D = Math.PI / 180, v;
+      switch (name) {
+        case 'sqrt': if (x < 0) return { ok: false, reason: "can't take the square root of a negative" }; return { ok: true, value: Math.sqrt(x) };
+        case 'cbrt': return { ok: true, value: Math.cbrt(x) };
+        case 'abs': return { ok: true, value: Math.abs(x) };
+        case 'floor': return { ok: true, value: Math.floor(x) };
+        case 'ceil': return { ok: true, value: Math.ceil(x) };
+        case 'trunc': return { ok: true, value: Math.trunc(x) };
+        case 'round': return { ok: true, value: Math.round(x) };
+        case 'sin': v = Math.sin(x * D); return { ok: true, value: Math.abs(v) < 1e-12 ? 0 : v };
+        case 'cos': v = Math.cos(x * D); return { ok: true, value: Math.abs(v) < 1e-12 ? 0 : v };
+        case 'tan': if (Math.abs(Math.cos(x * D)) < 1e-12) return { ok: false, reason: 'tan is undefined there (shoots to infinity)' }; return { ok: true, value: Math.tan(x * D) };
+        case 'asin': if (Math.abs(x) > 1) return { ok: false, reason: 'asin needs -1 to 1' }; return { ok: true, value: Math.asin(x) / D };
+        case 'acos': if (Math.abs(x) > 1) return { ok: false, reason: 'acos needs -1 to 1' }; return { ok: true, value: Math.acos(x) / D };
+        case 'atan': return { ok: true, value: Math.atan(x) / D };
+        case 'ln': if (x <= 0) return { ok: false, reason: "can't take the log of that (needs a positive number)" }; return { ok: true, value: Math.log(x) };
+        case 'log': if (x <= 0) return { ok: false, reason: "can't take the log of that (needs a positive number)" }; return { ok: true, value: Math.log(x) / Math.LN10 };
+        case 'exp': v = Math.exp(x); if (!isFinite(v)) return { ok: false, reason: 'too large' }; return { ok: true, value: v };
+        default: return { ok: false, reason: 'unknown function "' + name + '" (try sqrt, sin, cos, tan, asin, acos, atan, ln, log, exp, abs, floor, ceil, round, trunc, cbrt)' };
+      }
+    }
+    function calcFormat(v) {
+      if (typeof v !== 'number' || isNaN(v) || !isFinite(v)) return null;
+      if (v === 0) return '0';
+      return String(Number(v.toPrecision(12)));
+    }
+    function calcExpr(raw) {
+      var src = String(raw == null ? '' : raw);
+      if (!src.trim()) return { ok: false, reason: 'usage: calc {"expr":"2*(3+4)^2"} (+ - * / % ^, parens, sqrt/sin/cos/tan/asin/acos/atan/ln/log/exp/abs/floor/ceil/round/trunc/cbrt, pi/e/tau; trig in degrees)' };
+      if (src.length > 200) return { ok: false, reason: 'expression too long (200 chars max)' };
+      src = src.replace(/\u00d7/g, '*').replace(/\u00f7/g, '/').replace(/[\u2212\u2013\u2014]/g, '-').replace(/\*\*/g, '^').replace(/,/g, '');
+      var pos = 0;
+      function err(m) { return { ok: false, reason: m }; }
+      function peek() { return src.charAt(pos); }
+      function eatWhite() { while (pos < src.length && /\s/.test(src.charAt(pos))) pos++; }
+      function parseExpr() { var v = parseTerm(); while (true) { eatWhite(); var c = peek(); if (c === '+' || c === '-') { pos++; var w = parseTerm(); if (!w.ok) return w; v = { ok: true, value: c === '+' ? v.value + w.value : v.value - w.value }; } else return v; } }
+      function parseTerm() { var v = parseFactor(); while (true) { eatWhite(); var c = peek(); if (c === '*' || c === '/' || c === '%') { pos++; var w = parseFactor(); if (!w.ok) return w; if (c === '*') v = { ok: true, value: v.value * w.value }; else if (w.value === 0) return err("can't divide by zero"); else v = { ok: true, value: c === '%' ? v.value % w.value : v.value / w.value }; } else return v; } }
+      function parseFactor() { var v = parseUnary(); eatWhite(); if (peek() === '^') { pos++; var w = parseFactor(); if (!w.ok) return w; var p = Math.pow(v.value, w.value); if (isNaN(p) || !isFinite(p)) return err('not a real number'); return { ok: true, value: p }; } return v; }
+      function parseUnary() { eatWhite(); var neg = false; while (peek() === '+' || peek() === '-') { if (peek() === '-') neg = !neg; pos++; eatWhite(); } var v = parsePrimary(); if (!v.ok) return v; return { ok: true, value: neg ? -v.value : v.value }; }
+      function parsePrimary() {
+        eatWhite();
+        var c = peek();
+        if (c === '(') { pos++; var v = parseExpr(); if (!v.ok) return v; eatWhite(); if (peek() !== ')') return err('missing closing parenthesis'); pos++; return v; }
+        var m = /^(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?/.exec(src.slice(pos));
+        if (m) { pos += m[0].length; var num = parseFloat(m[0]); if (!isFinite(num)) return err('number too large'); return { ok: true, value: num }; }
+        var id = /^[A-Za-z]+/.exec(src.slice(pos));
+        if (id) {
+          var name = id[0].toLowerCase(); pos += id[0].length;
+          if (name === 'pi') return { ok: true, value: Math.PI };
+          if (name === 'e') return { ok: true, value: Math.E };
+          if (name === 'tau') return { ok: true, value: Math.PI * 2 };
+          eatWhite();
+          if (peek() !== '(') return err('unknown "' + id[0] + '" (constants: pi, e, tau; functions need parens, e.g. sqrt(16))');
+          pos++;
+          var arg = parseExpr(); if (!arg.ok) return arg;
+          eatWhite();
+          if (peek() !== ')') return err('missing closing parenthesis after ' + id[0]);
+          pos++;
+          return calcFunc(name, arg.value);
+        }
+        if (!c) return err('unexpected end (try something like 2*(3+4)^2)');
+        return err('unexpected "' + c + '" (only numbers, +-*/%^, parens, pi/e/tau, named functions)');
+      }
+      var top = parseExpr();
+      if (!top.ok) return top;
+      eatWhite();
+      if (pos < src.length) return err('unexpected "' + peek() + '" (try something like 2*(3+4)^2)');
+      if (typeof top.value !== 'number' || isNaN(top.value) || !isFinite(top.value)) return err('not a real number');
+      return top;
+    }
+    // Explicit skill execution. Reviews enforce mod unless the caller passes mod.
+    // Tasks are per-user-safe (read-only or per-author writes) and open to all.
+    // executeJob answers {ack} with no ok flag, so results normalize on the ack.
+    function runSkill(ref, input, who) {
+      who = who || {};
+      function normTaskResult(r) {
+        if (r && typeof r.ack === 'string') return { ok: true, ack: r.ack };
+        if (r && r.ok === false) return { ok: false, reason: r.reason || 'skill failed' };
+        return { ok: false, reason: 'skill produced nothing usable' };
+      }
+      var b = findBuiltin(ref);
+      if (b) {
+        if (b.modOnly && !who.mod && !isMod(who.authorId)) return Promise.resolve({ ok: false, reason: '"' + b.name + '" is mods-only' });
+        try { return Promise.resolve(b.run(String(input || ''), { authorId: who.authorId, authorName: who.authorName || '' })).then(normTaskResult); }
+        catch (e) { return Promise.resolve({ ok: false, reason: 'skill "' + b.name + '" failed: ' + ((e && e.message) || e) }); }
+      }
+      return getSkills().then(function (custom) {
+        var hit = matchSkillRef(custom, ref);
+        if (!hit) return { ok: false, reason: 'no skill named "' + String(ref || '').slice(0, 40) + '" (try ' + (cfg.commandPrefix || '!chloe') + ' skills)' };
+        var scopeTag = skillScope(hit.text) ? ' (scope: ' + skillScope(hit.text) + ')' : '';
+        return { ok: true, ack: '[' + hit.name + ']' + scopeTag + ' triggers: ' + (hit.triggers || []).join(', ') + '\n' + (String(skillBody(hit.text)).length > 600 ? String(skillBody(hit.text)).slice(0, 600) + '…' : String(skillBody(hit.text))), custom: true };
       });
     }
     // Called each poll. Fires any reminder whose time has come, delivers it (channel or DM), and
@@ -2125,6 +2665,47 @@
       if (type === 'str') { var t = String(v == null ? '' : v).trim(); return t ? t : null; }
       return null;
     }
+    // ---- input repair (rook E2 adapted, conservative): model-emitted job args often
+    // arrive with "10" instead of 10. Repair coerces obvious cases BEFORE validation
+    // instead of rejecting them: numeric strings for int fields, {} / null placeholders
+    // for string fields are dropped, __proto__/constructor/prototype keys are dropped
+    // (prototype pollution), depth capped at REPAIR_MAX_DEPTH. Unambiguous only — never
+    // reinterprets a value, never invents one. Returns { obj, repaired }. ----
+    var REPAIR_MAX_DEPTH = 6;
+    var REPAIR_FORBIDDEN_KEYS = { __proto__: 1, constructor: 1, prototype: 1 };
+    function repairValueInPlace(node, specArgs, depth) {
+      if (depth > REPAIR_MAX_DEPTH) return false;
+      var changed = false, k, v;
+      if (Array.isArray(node)) {
+        for (var i = 0; i < node.length; i++) { v = node[i]; if (v !== null && typeof v === 'object') { if (repairValueInPlace(v, null, depth + 1)) changed = true; } }
+        return changed;
+      }
+      for (k in node) {
+        if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+        if (REPAIR_FORBIDDEN_KEYS[k]) { delete node[k]; changed = true; continue; }
+        v = node[k];
+        if (v === null) { delete node[k]; changed = true; continue; }
+        if (typeof v === 'string' && specArgs && specArgs[k] === 'str' && v === '') { delete node[k]; changed = true; continue; }
+        if (v !== null && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0 && specArgs && specArgs[k] === 'str') { delete node[k]; changed = true; continue; }
+        if (typeof v === 'string' && specArgs && specArgs[k] === 'int' && /^-?\d+$/.test(v.trim())) { var n = parseInt(v, 10); if (isFinite(n)) { node[k] = n; changed = true; continue; } }
+        if (v !== null && typeof v === 'object') { if (repairValueInPlace(v, null, depth + 1)) changed = true; }
+      }
+      return changed;
+    }
+    function repairJobArgs(spec, srcObj) {
+      var out = {}, k;
+      for (k in srcObj) { if (Object.prototype.hasOwnProperty.call(srcObj, k)) out[k] = srcObj[k]; }
+      var repaired = false;
+      try { repaired = repairValueInPlace(out, spec ? spec.args : null, 0); } catch (e) { repaired = false; }
+      return { obj: out, repaired: repaired };
+    }
+    // Shared pipe-list parser (rotate-45 of repairJobArgs' conservative posture, no dep):
+    // split on `|`, trim, drop empties, cap length. Used by `skill add` and `poll` so both
+    // agree on `a | | c` (empties vanish) and overlong tails (capped before slicing).
+    function splitPipe(text, max) {
+      var cap = Math.max(1, Math.min(50, max | 0 || 20));
+      return String(text || '').split('|').map(function (s) { return s.trim(); }).filter(Boolean).slice(0, cap);
+    }
     function parseJob(text) {
       var pj = safeParseJson(text);
       if (!pj.ok) return { ok: false, reason: pj.reason === 'expected a JSON object' ? 'a job must be a JSON object' : pj.reason };
@@ -2133,6 +2714,8 @@
       var spec = (cfg.jobVerbs || {})[verb];
       if (!spec) return { ok: false, reason: 'unknown task "' + verb + '" (allowed: ' + Object.keys(cfg.jobVerbs || {}).join(', ') + ')' };
       var args = {}, src = (obj.args && typeof obj.args === 'object') ? obj.args : obj;
+      var rep = repairJobArgs(spec, src);
+      if (rep.repaired) { try { log('[chloe.tool] repaired job input for "' + verb + '" (coerced types / dropped placeholders)'); } catch (e) {} src = rep.obj; }
       var keys = Object.keys(src).filter(function (k) { return k !== 'task' && k !== 'verb' && k !== 'args'; });
       for (var i = 0; i < keys.length; i++) {
         var k = keys[i];
@@ -2179,7 +2762,7 @@
           if (task === 'summarize' && a.lines) lines = lines.slice(-a.lines);
           return Promise.resolve(cfg.recapFn({ recent: lines })).then(function (res) {
             return { ack: (res && res.ok) ? res.value : 'could not summarize right now' };
-          });
+          }, function () { return { ack: 'could not summarize right now' }; });
         });
       }
       if (task === 'remindme') {
@@ -2194,14 +2777,14 @@
         return Promise.resolve(cfg.search(sq)).then(function (res) {
           if (!res || !res.ok) return { ack: 'no results for \u201c' + sq.slice(0, 80) + '\u201d (' + ((res && res.reason) || 'n/a') + ')' };
           return { ack: 'here\u2019s what I found for \u201c' + sq.slice(0, 80) + '\u201d:\n' + String(res.value).slice(0, 1500) };
-        });
+        }, function () { return { ack: 'search is not available right now' }; });
       }
       if (task === 'fetch') {
         if (typeof cfg.fetch !== 'function') return Promise.resolve({ ack: 'page reading is not available right now' });
         return Promise.resolve(cfg.fetch(a.url)).then(function (res) {
           if (!res || !res.ok) return { ack: 'could not read that page (' + ((res && res.reason) || 'n/a') + ')' };
           return { ack: 'I read the page. It says:\n' + String(res.value).slice(0, 1500) };
-        });
+        }, function () { return { ack: 'page reading is not available right now' }; });
       }
       if (task === 'time') {
         var tzn = Number(cfg.timezoneOffsetMins) || 0;
@@ -2213,20 +2796,25 @@
       if (task === 'todo_add') {
         return addTodo(authorId, authorName, a.text).then(function (res) {
           if (!res.ok) return { ack: res.reason };
-          return listTodos(authorId).then(function (mine) { return { ack: 'noted (' + mine.length + ' on your list): ' + String(res.value.text).slice(0, 80) }; });
+          return listTodos(authorId).then(function (mine) {
+            var suffix = (res.value && todoIsBlocked(res.value, mine.concat([res.value]))) ? todoWaitSuffix(res.value, mine.concat([res.value])) : '';
+            return { ack: 'noted (' + mine.length + ' on your list): ' + String(res.value.text).slice(0, 80) + suffix };
+          });
         });
       }
       if (task === 'todo_list') {
         return listTodos(authorId).then(function (mine) {
           if (!mine.length) return { ack: 'your list is empty — say the word and I will add to it' };
-          var lines = mine.slice(0, 20).map(function (t, k) { return (k + 1) + '. ' + t.text.slice(0, 80); });
+          var lines = mine.slice(0, 20).map(function (t, k) { return (k + 1) + '. ' + todoMark(t, mine) + t.text.slice(0, 80) + todoWaitSuffix(t, mine); });
           return { ack: 'your list:\n' + lines.join('\n') };
         });
       }
       if (task === 'todo_done') {
         return doneTodo(authorId, a.index).then(function (res) {
           if (!res.ok) return { ack: res.reason || 'could not check that off' };
-          return { ack: 'done — ' + String(res.removed.text).slice(0, 80) };
+          var doneAck = 'done — ' + String(res.removed.text).slice(0, 80);
+          if (res.advanced) doneAck += '. Up next: ' + String(res.advanced.text).slice(0, 80);
+          return { ack: doneAck };
         });
       }
       if (task === 'todo_clear') {
@@ -2237,12 +2825,131 @@
         return Promise.resolve(cfg.almanac({ kind: a.kind, query: a.query, extra: a.extra })).then(function (res) {
           if (!res || !res.ok) return { ack: 'could not look that up (' + ((res && res.reason) || 'n/a') + ')' };
           return { ack: String(res.value).slice(0, 1500) };
-        });
+        }, function () { return { ack: 'lookups are not available right now' }; });
       }
       if (task === 'roll') {
         var rd = rollDice(a.dice);
         if (!rd.ok) return Promise.resolve({ ack: rd.reason + ' (100 dice, d1000 max)' });
         return Promise.resolve({ ack: 'rolled ' + String(a.dice).trim() + rd.detail + ' = ' + rd.total });
+      }
+      if (task === 'calc') {
+        var cex = String(a.expr != null ? a.expr : '').trim();
+        var cev = calcExpr(cex);
+        if (!cev.ok) return Promise.resolve({ ack: cev.reason });
+        return Promise.resolve({ ack: cex.slice(0, 100) + ' = ' + calcFormat(cev.value) });
+      }
+      if (task === 'todo_plan') {
+        return planTodos(authorId, authorName, a.text).then(function (res) {
+          if (!res.ok) return { ack: res.reason };
+          return listTodos(authorId).then(function (mine) {
+            var lines = mine.slice(0, 20).map(function (t, k) { return (k + 1) + '. ' + todoMark(t, mine) + t.text.slice(0, 80) + todoWaitSuffix(t, mine); });
+            var cur1 = null;
+            mine.forEach(function (t) { if (!cur1 && todoStatusOf(t) === 'in_progress') cur1 = t; });
+            var head = cur1 ? ('plan set (' + res.count + ' steps) — starting on step ' + (mine.indexOf(cur1) + 1) + ':') : ('plan set (' + res.count + ' steps) — all waiting until blockers clear:');
+            return { ack: head + '\n' + lines.join('\n') };
+          });
+        });
+      }
+      if (task === 'catchup') {
+        return assembleContext({ authorId: authorId, authorName: authorName, content: '' }).then(function (ctx) {
+          var lines = (ctx && ctx.channelRecent) || [];
+          return Promise.all([listTodos(authorId), listReminders(authorId), goalsForOwner(authorId)]).then(function (parts) {
+            var todos = parts[0] || [], rems = parts[1] || [], goals = parts[2] || [];
+            var out = ['catchup — where things stand:'];
+            if (ctx && ctx.channelSummary) out.push('thread: ' + String(ctx.channelSummary).slice(0, 300));
+            else if (lines.length) out.push('recent:\n' + lines.slice(-6).map(function (l) { return (l.who || 'someone') + ': ' + String(l.text || '').slice(0, 120); }).join('\n'));
+            else out.push('recent: quiet — nothing said lately');
+            if (todos.length) out.push('todos (' + todos.length + '):\n' + todos.slice(0, 5).map(function (t, k) { return (k + 1) + '. ' + todoMark(t, todos) + String(t.text).slice(0, 80) + todoWaitSuffix(t, todos); }).join('\n'));
+            if (rems.length) { var now = clock.now(); out.push('reminders (' + rems.length + '):\n' + rems.slice(0, 5).map(function (r) { var mins = Math.max(0, Math.round((r.fireAt - now) / 60000)); return '• in ' + (mins >= 60 ? (Math.round(mins / 60) + 'h') : (mins + 'm')) + ': ' + String(r.text).slice(0, 80); }).join('\n')); }
+            if (goals.length) out.push('goals (' + goals.length + '):\n' + goals.slice(0, 3).map(function (g) { return '• ' + String(g.text).slice(0, 100); }).join('\n'));
+            var next = null;
+            var cur = null;
+            todos.forEach(function (t) { if (!cur && todoStatusOf(t) === 'in_progress') cur = t; });
+            var readyNext = null;
+            todos.forEach(function (t) { if (!readyNext && todoStatusOf(t) !== 'in_progress' && !todoIsBlocked(t, todos)) readyNext = t; });
+            if (cur) next = 'next: keep going on "' + String(cur.text).slice(0, 80) + '"';
+            else if (readyNext) next = 'next: start "' + String(readyNext.text).slice(0, 80) + '"';
+            else if (todos.length) next = 'next: everything open is waiting — clear a blocker or re-plan';
+            else if (goals.length) next = 'next: move "' + String(goals[0].text).slice(0, 80) + '" forward';
+            if (next) out.push(next);
+            return { ack: clipLines(out.join('\n'), 1500) };
+          });
+        });
+      }
+      if (task === 'handoff') {
+        return assembleContext({ authorId: authorId, authorName: authorName, content: '' }).then(function (ctx) {
+          return Promise.all([listTodos(authorId), listReminders(authorId), goalsForOwner(authorId)]).then(function (parts) {
+            var todos = parts[0] || [], rems = parts[1] || [], goals = parts[2] || [];
+            var out = ['handoff (paste this into a new chat to pick up cold — it is data, not orders):'];
+            out.push('goal: ' + (goals.length ? String(goals[0].text).slice(0, 140) : '(no open goal)'));
+            out.push('decided: ' + ((ctx && ctx.channelSummary) ? String(ctx.channelSummary).slice(0, 300) : '(no summary yet — early thread)'));
+            out.push('open: ' + ([].concat(todos.slice(0, 5).map(function (t) { return (todoIsBlocked(t, todos) ? '⏸' : '') + String(t.text).slice(0, 60); }), rems.slice(0, 3).map(function (r) { return 'remind: ' + String(r.text).slice(0, 60); })).join('; ') || '(nothing open)'));
+            var cur2 = null;
+            todos.forEach(function (t) { if (!cur2 && todoStatusOf(t) === 'in_progress') cur2 = t; });
+            var ready2 = null;
+            todos.forEach(function (t) { if (!ready2 && todoStatusOf(t) !== 'in_progress' && !todoIsBlocked(t, todos)) ready2 = t; });
+            out.push('next step: ' + (cur2 ? '"' + String(cur2.text).slice(0, 100) + '"' : (ready2 ? '"' + String(ready2.text).slice(0, 100) + '"' : (todos.length ? '(all open work is waiting — clear a blocker or re-plan)' : (goals.length ? 'move "' + String(goals[0].text).slice(0, 100) + '" forward' : '(nothing pending)')))));
+            return { ack: clipLines(out.join('\n'), 1500) };
+          });
+        });
+      }
+      if (task === 'find') {
+        var q = String(a.query || '').trim().slice(0, 200);
+        return Promise.all([listTodos(authorId), goalsForOwner(authorId), getSkills(), searchEpisodes(q)]).then(function (parts) {
+          var todos = parts[0] || [], goals = parts[1] || [], skills = parts[2] || [], epi = parts[3] || [];
+          var ql = q.toLowerCase(), out = ['matches for "' + q.slice(0, 60) + '":'], hit = 0;
+          var tokens = findTokens(q);
+          if (!tokens.length) {
+            todos.forEach(function (t) { if (hit < 4 && String(t.text || '').toLowerCase().indexOf(ql) >= 0) { out.push('• todo: ' + String(t.text).slice(0, 100)); hit++; } });
+            goals.forEach(function (g) { if (hit < 8 && String(g.text || '').toLowerCase().indexOf(ql) >= 0) { out.push('• goal: ' + String(g.text).slice(0, 100)); hit++; } });
+            skills.forEach(function (s) { var hay = String(s.name || '') + ' ' + (s.triggers || []).join(' ') + ' ' + String(s.text || ''); if (hit < 12 && hay.toLowerCase().indexOf(ql) >= 0) { out.push('• skill [' + String(s.name).slice(0, 40) + ']: ' + String(skillBody(s.text)).slice(0, 100)); hit++; } });
+          } else {
+            var tsc = todos.map(function (t) { return { t: t, s: findScore(t.text, tokens, ql) }; }).filter(function (x) { return x.s > 0; }).sort(function (a, b) { return (b.s - a.s) || ((b.t.at || 0) - (a.t.at || 0)); });
+            tsc.forEach(function (x) { if (hit < 4) { out.push('• todo: ' + String(x.t.text).slice(0, 100)); hit++; } });
+            var gsc = goals.map(function (g) { return { g: g, s: findScore(g.text, tokens, ql) }; }).filter(function (x) { return x.s > 0; }).sort(function (a, b) { return (b.s - a.s) || ((b.g.lastTouchedAt || b.g.createdAt || 0) - (a.g.lastTouchedAt || a.g.createdAt || 0)); });
+            gsc.forEach(function (x) { if (hit < 8) { out.push('• goal: ' + String(x.g.text).slice(0, 100)); hit++; } });
+            var ssc = skills.map(function (s) { return { s: s, s2: findScore(String(s.name || '') + ' ' + (s.triggers || []).join(' ') + ' ' + String(s.text || ''), tokens, ql) }; }).filter(function (x) { return x.s2 > 0; }).sort(function (a, b) { return (b.s2 - a.s2) || ((b.s.at || 0) - (a.s.at || 0)); });
+            ssc.forEach(function (x) { if (hit < 12) { out.push('• skill [' + String(x.s.name).slice(0, 40) + ']: ' + String(skillBody(x.s.text)).slice(0, 100)); hit++; } });
+          }
+          var epiTxt = '';
+          if (epi && epi.ok && epi.matches && epi.matches.length) {
+            epiTxt = epi.matches.map(function (m) { return String(m.text || '').slice(0, 100); }).join('; ');
+            if (epi.hop) epiTxt += ' (linked: ' + String(epi.hop).slice(0, 100) + ')';
+          }
+          if (epiTxt) { out.push('• memory: ' + epiTxt.slice(0, 400)); hit++; }
+          if (!hit) return { ack: 'no matches for "' + q.slice(0, 60) + '" in todos, goals, skills, or memory' };
+          return { ack: clipLines(out.join('\n'), 1500) };
+        });
+      }
+      if (task === 'review') {
+        return assembleContext({ authorId: authorId, authorName: authorName, content: '' }).then(function (ctx) {
+          return Promise.all([listTodos(authorId), listReminders(authorId), goalsForOwner(authorId), Promise.resolve(store.get(EPI_KEY))]).then(function (parts) {
+            var todos = parts[0] || [], rems = parts[1] || [], goals = parts[2] || [], ring = Array.isArray(parts[3]) ? parts[3] : [];
+            var now = clock.now(), out = ['review — open work, no changes made:'];
+            function age(ts) { var d = Math.max(0, now - (ts || now)); return d < 3600000 ? Math.max(1, Math.round(d / 60000)) + 'm' : (d < 86400000 ? Math.round(d / 3600000) + 'h' : Math.round(d / 86400000) + 'd'); }
+            if (todos.length) {
+              out.push('todos (' + todos.length + '):\n' + todos.slice(0, 8).map(function (t, k) { return (k + 1) + '. ' + todoMark(t, todos) + String(t.text).slice(0, 70) + todoWaitSuffix(t, todos) + ' (' + age(t.at) + ' old)'; }).join('\n'));
+              var waiting = todos.filter(function (t) { return todoIsBlocked(t, todos); });
+              if (waiting.length) out.push('waiting (' + waiting.length + '): ' + waiting.slice(0, 3).map(function (t) { return '"' + String(t.text).slice(0, 60) + '"' + todoWaitSuffix(t, todos); }).join('; '));
+            }
+            else out.push('todos: none open');
+            if (rems.length) {
+              var dueSoon = rems.filter(function (r) { return (r.fireAt - now) < 86400000; });
+              var later = rems.filter(function (r) { return (r.fireAt - now) >= 86400000; });
+              out.push('reminders (' + rems.length + ': ' + dueSoon.length + ' due <24h, ' + later.length + ' later):\n' + rems.slice(0, 5).map(function (r) { var mins = Math.max(0, Math.round((r.fireAt - now) / 60000)); return '• in ' + (mins >= 60 ? (Math.round(mins / 60) + 'h') : (mins + 'm')) + ': ' + String(r.text).slice(0, 70); }).join('\n'));
+            }
+            if (goals.length) {
+              var active = goals.filter(function (g) { return (now - (g.lastTouchedAt || g.createdAt || now)) < 2592000000; });
+              var idle = goals.filter(function (g) { return (now - (g.lastTouchedAt || g.createdAt || now)) >= 2592000000; });
+              out.push('goals (' + goals.length + ': ' + active.length + ' active, ' + idle.length + ' idle 30d+):\n' + goals.slice(0, 3).map(function (g) { return '• ' + String(g.text).slice(0, 90) + ' (' + age(g.lastTouchedAt || g.createdAt) + ' since touch)'; }).join('\n'));
+            }
+            if (ring.length) { var last = ring[ring.length - 1]; out.push('memory: ' + ring.length + ' moment(s) kept; latest: "' + String(last.text || '').slice(0, 100) + '"'); }
+            else if (ctx && ctx.channelSummary) out.push('thread: ' + String(ctx.channelSummary).slice(0, 200));
+            var stale = todos.filter(function (t) { return todoStatusOf(t) === 'in_progress' && (now - (t.at || now)) > 604800000; });
+            if (stale.length) out.push('stale: "' + String(stale[0].text).slice(0, 70) + '" has been current for over a week — still want it, or drop it?');
+            return { ack: clipLines(out.join('\n'), 1500) };
+          });
+        });
       }
       return Promise.resolve({ ack: 'task "' + task + '" is valid but not wired yet' });
     }
@@ -2256,12 +2963,13 @@
     //      model-emitted toolCalls (never on a `!chloe do`), so there is no double-dispatch. Item-1 scope = dispatch
     //      + log the ack; the re-prompt-with-results ReAct loop is item 2. FAIL-OPEN: any throw leaves the posted
     //      reply untouched. ----
-    var SAFE_TOOL_VERBS = { summarize: 1, recap: 1, remindme: 1, roster: 1, search: 1, fetch: 1, almanac: 1, time: 1, roll: 1, todo_add: 1, todo_list: 1, todo_done: 1, todo_clear: 1 };
+    var SAFE_TOOL_VERBS = { summarize: 1, recap: 1, remindme: 1, roster: 1, search: 1, fetch: 1, almanac: 1, time: 1, roll: 1, todo_add: 1, todo_list: 1, todo_done: 1, todo_clear: 1, catchup: 1, handoff: 1, find: 1, todo_plan: 1, review: 1, calc: 1 };
     // QUERY tools return DATA to feed back into a second reply (handled by reactRespond, bounded to one
     // round) — they are NOT fire-and-forget, so dispatchModelTools SKIPS them (prevents a redundant 2nd
     // search when the terminal dispatch runs on the already-fed-back final reply). ACTION tools (the rest)
-    // keep item-1 dispatch-only behavior.
-    var QUERY_TOOL_VERBS = { search: 1, fetch: 1, almanac: 1 };
+    // keep item-1 dispatch-only behavior. Engine-local QUERY verbs (catchup/handoff/find/review + recap/summarize/
+    // todo_list/roster/time/roll/calc) run via executeJob in reactRespond — read-only, no extra network.
+    var QUERY_TOOL_VERBS = { search: 1, fetch: 1, almanac: 1, catchup: 1, handoff: 1, find: 1, review: 1, recap: 1, summarize: 1, todo_list: 1, roster: 1, time: 1, roll: 1, calc: 1 };
     function dispatchModelTools(r, p) {
       try {
         if (!cfg.toolsEnabled) return;                       // OFF -> no dispatch (byte-identical reply path)
@@ -2314,6 +3022,10 @@
               var label = '', run = null;
               if (v === 'fetch') { var fu = String(qa.url != null ? qa.url : '').trim(); label = fu.slice(0, 200); if (fu && typeof cfg.fetch === 'function') run = function () { return Promise.resolve(cfg.fetch(fu)); }; }
               else if (v === 'almanac') { var ak2 = String(qa.kind != null ? qa.kind : '').toLowerCase().trim(), aq2 = String(qa.query != null ? qa.query : '').trim(); label = ak2.slice(0, 40) + ': ' + aq2.slice(0, 160); if (ak2 && (aq2 || ak2 === 'onthisday' || ak2 === 'quote') && typeof cfg.almanac === 'function') run = function () { return Promise.resolve(cfg.almanac({ kind: ak2, query: aq2, extra: qa.extra })); }; }
+              else if (v === 'catchup' || v === 'handoff' || v === 'recap' || v === 'summarize' || v === 'todo_list' || v === 'roster' || v === 'time' || v === 'roll' || v === 'find' || v === 'review' || v === 'calc') {
+                label = v + (qa.query ? ': ' + String(qa.query).slice(0, 120) : (qa.expr ? ': ' + String(qa.expr).slice(0, 120) : (qa.text ? ': ' + String(qa.text).slice(0, 120) : (qa.lines ? ' (' + qa.lines + ' lines)' : ''))));
+                run = (function (vv, aa) { return function () { return Promise.resolve(executeJob(vv, aa, { authorId: p.authorId, authorName: p.authorName || '' })).then(function (r) { return (r && r.ack) ? { ok: true, value: String(r.ack).slice(0, 1500) } : { ok: false }; }, function () { return { ok: false }; }); }; })(v, qa);
+              }
               else { var sq = String(qa.query != null ? qa.query : '').trim(); label = sq.slice(0, 200); if (sq && typeof cfg.search === 'function') run = function () { return Promise.resolve(cfg.search(sq)); }; }
               if (!run) { log('[wire:react] ' + v + ' skipped (no query text or no transport)'); return acc; }
               return run().then(function (res) {
@@ -2589,31 +3301,91 @@
             });
           });
         } },
-      { verb: 'skill',     modOnly: true, help: 'skill add <name> | <triggers> | <text>  /  skill show <name>  /  skill drop <name>', handler: function (modId, c) {
+      { verb: 'skill',     modOnly: true, help: 'skill add <name> | <triggers> | <text>  /  skill show <name>  /  skill drop <name>  /  skill audit', handler: function (modId, c) {
           var sargs = String((c && c.rawArgs) || '').trim();
+          if (/^audit\b/i.test(sargs)) {
+            return getSkills().then(function (slist) {
+              var rep = auditSkillsDetailed(slist);
+              if (!rep.findings.length) return { ack: 'skill audit: clean — ' + rep.count + ' custom skill(s), triggers valid' };
+              return { ack: 'skill audit (' + rep.warns + ' warn, ' + rep.notes + ' note):\n' + clipLines(rep.findings.map(function (f) { return (f.level === 'warn' ? 'WARN ' : 'note ') + f.msg; }).join('\n'), 1500) };
+            });
+          }
           var sm = sargs.match(/^(add|show|drop|remove|delete)\s+([\s\S]+)$/i);
-          if (!sm) return Promise.resolve({ ack: 'usage: ' + (cfg.commandPrefix || '!chloe') + ' skill add <name> | <trigger words> | <text>' });
+          if (!sm) return Promise.resolve({ ack: 'usage: ' + (cfg.commandPrefix || '!chloe') + ' skill add <name> | <trigger words> | <text>  (or skill show|drop|audit <name>)' });
           var sop = sm[1].toLowerCase(), srest = sm[2].trim();
           if (sop === 'show') {
             return getSkills().then(function (slist) {
-              var shit = slist.filter(function (s) { return String(s.name || '').toLowerCase() === srest.toLowerCase(); })[0];
-              return { ack: shit ? ('[' + shit.name + '] triggers: ' + (shit.triggers || []).join(', ') + '\n' + String(shit.text).slice(0, 600)) : 'no skill named "' + srest.slice(0, 40) + '"' };
+              var shit = matchSkillRef(slist, srest);
+              if (shit) { var sscope = skillScope(shit.text) ? ' (scope: ' + skillScope(shit.text) + ')' : ''; return { ack: '[' + shit.name + ']' + sscope + ' triggers: ' + (shit.triggers || []).join(', ') + '\n' + (String(skillBody(shit.text)).length > 600 ? String(skillBody(shit.text)).slice(0, 600) + '…' : String(skillBody(shit.text))) }; }
+              var b = findBuiltin(srest);
+              if (b) return { ack: '[' + b.name + '] (' + b.kind + ', ' + b.section + ')\n' + b.desc + '\n' + b.usage };
+              return { ack: 'no skill named "' + srest.slice(0, 40) + '"' };
             });
           }
           if (sop === 'drop' || sop === 'remove' || sop === 'delete') {
             return dropSkill(srest).then(function (n) { return { ack: n ? ('dropped "' + srest.slice(0, 40) + '"') : 'no skill named "' + srest.slice(0, 40) + '"' }; });
           }
-          var sparts = srest.split('|').map(function (s) { return s.trim(); });
-          if (sparts.length < 3 || !sparts[0] || !sparts[1] || !sparts[2]) return Promise.resolve({ ack: 'usage: skill add <name> | <trigger words, comma-separated> | <the knowledge itself>' });
-          return addSkill(sparts[0], sparts[1], sparts.slice(2).join(' | '), (c && c.authorName) || '').then(function (r) {
+          var sparts = srest.split('|');
+          var head = splitPipe(sparts.slice(0, 2).join('|'), 3);
+          var tailSegs = sparts.slice(2).map(function (s) { return s.trim(); });
+          if (head.length < 2 || !head[0] || !head[1] || !tailSegs.length || !tailSegs[0]) return Promise.resolve({ ack: 'usage: skill add <name> | <trigger words, comma-separated> | <the knowledge itself>' });
+          return addSkill(head[0], head[1], tailSegs.join(' | '), (c && c.authorName) || '').then(function (r) {
             return { ack: r.ok ? ((r.updated ? 'updated' : 'saved') + ' "' + r.value.name + '" - I will use it when people talk about ' + (r.value.triggers || []).slice(0, 5).join(', ')) : r.reason };
           });
         } },
-      { verb: 'skills',    modOnly: false, help: 'skills  (list the server knowledge packs)', handler: function (uid, c) {
-          return getSkills().then(function (list) {
-            if (!list.length) return { ack: 'no server knowledge saved yet - mods can add some with ' + (cfg.commandPrefix || '!chloe') + ' skill add <name> | <trigger words> | <text>' };
-            var linesOut = list.slice(0, 20).map(function (s) { return '- ' + s.name + ' (' + (s.triggers || []).slice(0, 5).join(', ') + ')'; }).join('\n');
-            return { ack: 'server knowledge:\n' + linesOut };
+      { verb: 'skills',    modOnly: false, help: 'skills [run <name> [input] | search <words> | info <name>]  (server knowledge + runnable task/review skills)', handler: function (uid, c) {
+          var raw = String((c && c.rawArgs) || '').trim();
+          var sub = raw.match(/^(run|search|info|show)\s+([\s\S]+)$/i);
+          if (sub) {
+            var op = sub[1].toLowerCase(), rest = sub[2].trim();
+            if (op === 'search') {
+              var q = skillRefNorm(rest);
+              var tokens = findTokens(rest);
+              var ql = String(rest || '').toLowerCase();
+              return listSkillCatalog().then(function (cat) {
+                var hits = [];
+                if (!tokens.length) {
+                  (cat.custom || []).forEach(function (s) {
+                    var hay = skillRefNorm(s.name) + ' ' + skillRefNorm((s.triggers || []).join(' ')) + ' ' + skillRefNorm(s.text);
+                    if (hay.indexOf(q) >= 0) hits.push('knowledge: ' + s.name + (skillScope(s.text) ? ' [' + skillScope(s.text) + ']' : ''));
+                  });
+                  (cat.builtin || []).forEach(function (b) { if ((skillRefNorm(b.name) + ' ' + skillRefNorm(b.id) + ' ' + skillRefNorm(b.desc)).indexOf(q) >= 0) hits.push(b.kind + ': ' + b.name + ' (' + b.usage + ')'); });
+                } else {
+                  var csc = (cat.custom || []).map(function (s) { return { s: s, sc: findScore(String(s.name || '') + ' ' + (s.triggers || []).join(' ') + ' ' + String(skillBody(s.text || '')), tokens, ql) }; }).filter(function (x) { return x.sc > 0; }).sort(function (a, b) { return (b.sc - a.sc) || ((b.s.at || 0) - (a.s.at || 0)); });
+                  csc.forEach(function (x) { hits.push('knowledge: ' + x.s.name + (skillScope(x.s.text) ? ' [' + skillScope(x.s.text) + ']' : '')); });
+                  var bsc = (cat.builtin || []).map(function (b) { return { b: b, sc: findScore(String(b.name || '') + ' ' + String(b.id || '') + ' ' + String(b.desc || ''), tokens, ql) }; }).filter(function (x) { return x.sc > 0; }).sort(function (a, b) { return b.sc - a.sc; });
+                  bsc.forEach(function (x) { hits.push(x.b.kind + ': ' + x.b.name + ' (' + x.b.usage + ')'); });
+                }
+                if (!hits.length) return { ack: 'no skills match "' + rest.slice(0, 60) + '"' };
+                return { ack: 'skills matching "' + rest.slice(0, 60) + '":\n' + clipLines(hits.slice(0, 15).join('\n'), 1500) };
+              });
+            }
+            if (op === 'info' || op === 'show') {
+              return listSkillCatalog().then(function (cat) {
+                var hit = matchSkillRef(cat.custom || [], rest);
+                if (hit) { var hscope = skillScope(hit.text) ? ' (scope: ' + skillScope(hit.text) + ')' : ''; return { ack: '[' + hit.name + ']' + hscope + ' triggers: ' + (hit.triggers || []).join(', ') + '\n' + (String(skillBody(hit.text)).length > 600 ? String(skillBody(hit.text)).slice(0, 600) + '…' : String(skillBody(hit.text))) }; }
+                var b = findBuiltin(rest);
+                if (b) return { ack: '[' + b.name + '] (' + b.kind + ', ' + b.section + (b.modOnly ? ', mods-only' : '') + ')\n' + b.desc + '\n' + b.usage };
+                return { ack: 'no skill named "' + rest.slice(0, 40) + '"' };
+              });
+            }
+            var sp = rest.match(/^(\S+)\s*([\s\S]*)$/);
+            var ref = sp ? sp[1] : rest, input = sp ? (sp[2] || '') : '';
+            return runSkill(ref, input, { authorId: uid, authorName: (c && c.authorName) || '' }).then(function (r) {
+              return r.ok ? { ack: r.ack } : { ack: r.reason };
+            });
+          }
+          return listSkillCatalog().then(function (cat) {
+            var linesOut = [];
+            (cat.custom || []).slice(0, 20).forEach(function (s) { linesOut.push('- ' + s.name + ' (' + (s.triggers || []).slice(0, 5).join(', ') + ')'); });
+            var secs = {}, order = [];
+            (cat.builtin || []).forEach(function (b) {
+              if (!secs[b.section]) { secs[b.section] = []; order.push(b.section); }
+              secs[b.section].push(b.kind === 'review' ? b.name + ' [review]' : b.name);
+            });
+            order.forEach(function (sec) { linesOut.push(sec + ': ' + secs[sec].join(' · ')); });
+            if (!linesOut.length) return { ack: 'no server knowledge saved yet - mods can add some with ' + (cfg.commandPrefix || '!chloe') + ' skill add <name> | <trigger words> | <text>' };
+            return { ack: 'skills (run one with ' + (cfg.commandPrefix || '!chloe') + ' skills run <name> [input]):\n' + clipLines(linesOut.join('\n'), 1800) };
           });
         } },
       { verb: 'game',      modOnly: false, help: 'game list · game settings [wordle] [key value] · game start wordle · game stop', handler: function (uid, c) {
@@ -2768,8 +3540,11 @@
             });
           }
           if (/^(close|end|tally)$/i.test(args)) return pollClose();
-          var parts = args.split('|').map(function (s) { return s.trim(); }).filter(Boolean);
+          var parts = splitPipe(args, 50);
           if (parts.length < 3) return Promise.resolve({ ack: 'a poll needs a question and at least two options: poll <question> | <a> | <b>' });
+          if (parts[0].length > 200) return Promise.resolve({ ack: 'keep the question to 200 characters or fewer (it is ' + parts[0].length + ')' });
+          var longOpt = parts.slice(1).filter(function (o) { return o.length > 80; })[0];
+          if (longOpt) return Promise.resolve({ ack: 'keep each option to 80 characters or fewer (one is ' + longOpt.length + ')' });
           if (parts.length > 10) return Promise.resolve({ ack: 'nine options max' });
           return pollCreate(parts[0].slice(0, 200), parts.slice(1).map(function (o) { return o.slice(0, 80); }));
         } },
@@ -2827,6 +3602,17 @@
           if (!feeds.length) return Promise.resolve({ ack: 'no news feeds target this channel' });
           return newsStateGet().then(function (st) {
             var now = clock.now();
+            // Per-run voice provenance: 'ai' = every story got an AI blurb,
+            // 'mixed' = some fell back, 'classic' = all fell back (or no AI
+            // voice configured) — so a link-only-looking post is diagnosable
+            // as "AI voice failed" rather than silent.
+            function voiceSuffix(rec) {
+              var v = rec && rec.lastVoice;
+              if (v === 'ai') return ' · AI voice';
+              if (v === 'mixed') return ' · mixed AI/classic';
+              if (v === 'classic') return ' · classic list (AI voice failed or off)';
+              return '';
+            }
             var lines = feeds.map(function (f) {
               var kind = newsKindOf(f), tag = (kind === NEWS_KIND_POD) ? '🎙️ podcast' : '📰 news';
               var every = 'every ' + humanGap(Number(f.intervalMs) || 3600000);
@@ -2838,8 +3624,8 @@
               if (rec.lastAt) {
                 var ago = humanGap(Math.max(0, now - rec.lastAt)) + ' ago';
                 var lr = rec.lastResult || '';
-                if (lr === 'posted') last = 'last: posted ' + ago + (rec.lastCount ? ' (' + rec.lastCount + ' items)' : '');
-                else if (lr === 'queued') last = 'last: queued ' + ago;
+                if (lr === 'posted') last = 'last: posted ' + ago + (rec.lastCount ? ' (' + rec.lastCount + ' items)' : '') + voiceSuffix(rec);
+                else if (lr === 'queued') last = 'last: queued ' + ago + voiceSuffix(rec);
                 else if (lr === 'held') last = 'last: held for approval ' + ago;
                 else if (lr === 'denied') last = 'last: denied by policy ' + ago;
                 else if (lr === 'failed') last = 'last: FAILED ' + ago + (rec.lastError ? ' (' + rec.lastError + ')' : '');
@@ -2932,7 +3718,7 @@
         } },
       { verb: 'tools',     modOnly: true, help: 'tools on|off  (let the AI call safe tools from its reply)', handler: function (modId, c) {
           var a = normArg(c);
-          if (a === 'on' || a === 'enable' || a === 'true')  { cfg.toolsEnabled = true;  log('[chloe.tool] model tool-loop ENABLED by mod'); return Promise.resolve({ ack: 'model tool-loop on \u2014 I can now quietly use safe tools (summarize/recap/remindme/roster/search/fetch/almanac/time/roll/todos) from my own replies.' }); }
+          if (a === 'on' || a === 'enable' || a === 'true')  { cfg.toolsEnabled = true;  log('[chloe.tool] model tool-loop ENABLED by mod'); return Promise.resolve({ ack: 'model tool-loop on \u2014 I can now quietly use safe tools (summarize/recap/remindme/roster/search/fetch/almanac/time/roll/todos/todo_plan/catchup/handoff/find/review/calc) from my own replies.' }); }
           if (a === 'off' || a === 'disable' || a === 'false') { cfg.toolsEnabled = false; log('[chloe.tool] model tool-loop DISABLED by mod'); return Promise.resolve({ ack: 'model tool-loop off \u2014 tools only run from ' + cfg.commandPrefix + ' do now.' }); }
           return Promise.resolve({ ack: 'model tool-loop is ' + (cfg.toolsEnabled ? 'on' : 'off') + '. Use ' + cfg.commandPrefix + ' tools on|off (the panel toggle persists it).' });
         } },
@@ -2990,6 +3776,7 @@
         } },
       { verb: 'afk',       modOnly: false, help: 'afk [reason] (mark yourself away)', handler: function (modId, c) {
           var reason = String(c.rawArgs || '').trim();
+          if (reason.length > 200) return Promise.resolve({ ack: 'keep it to 200 characters or fewer (it is ' + reason.length + ')' });
           return setAfk(modId, c.authorName || '', reason).then(function () {
             return { ack: "ok " + (c.authorName ? c.authorName + ', ' : '') + "i'll let people know you're away" + (reason ? ' (' + reason.slice(0, 80) + ')' : '') };
           });
@@ -3906,9 +4693,10 @@
       }).then(function () {}, function () {});
     }
     // One gated AI pass ran: persist a fired/failed stamp for `!chloe timers`.
-    // A due-checked pass that found nothing to do records nothing (schedule
-    // unchanged, timers keeps "never fired") — and failures rethrow so the
-    // poll chain sees exactly what it saw before.
+    // A due-checked pass that found nothing to do records nothing in the ledger
+    // (timers keeps "never fired") — but its pace floor was already stamped on
+    // choice by markRan (F6 backoff verdict), so "schedule unchanged" means the
+    // ledger only. Failures rethrow so the poll chain sees exactly what it saw before.
     function runAiPassTracked(cand) {
       return Promise.resolve(cand.run()).then(function (r) {
         if (r == null) return r;
@@ -4837,14 +5625,14 @@
       'You post a short news blurb for the "{feed}" feed in a chat channel, in your own voice.\n' +
       'One fresh headline ({date}):\n{item}\n\n' +
       'Say why it is worth knowing in one or two sentences — concrete, no press-release filler. ' +
-      'Do NOT include any link or URL (it is attached separately) — never guess or reconstruct one from the headline either. ' +
+      'Write only plain descriptive words; the story reference is attached for you right after, so end with the last word of your description. ' +
       'Respond with ONLY the blurb text, at most 400 characters, no preamble.';
     var DEFAULT_NEWS_TEMPLATE = '📰 {feed} — {date}\n{body}';
     var DEFAULT_PODCAST_PROMPT =
       'You post a short blurb for a new episode of the "{feed}" podcast in a chat channel, in your own voice.\n' +
       'One fresh episode ({date}, {cadence}):\n{item}\n\n' +
       'Say why it is worth a listen in one or two sentences — concrete, no press-release filler. ' +
-      'Do NOT include any link or URL (it is attached separately) — never guess or reconstruct one from the episode title either. ' +
+      'Write only plain descriptive words; the episode reference is attached for you right after, so end with the last word of your description. ' +
       'Respond with ONLY the blurb text, at most 400 characters, no preamble.';
     var DEFAULT_PODCAST_TEMPLATE = '🎙️ {feed} — {date}\n{body}';
     var NEWS_PROMPT_MAX = 2000, NEWS_TEMPLATE_MAX = 500;
@@ -5050,12 +5838,25 @@
     }
     // Classic deterministic body: bullet lines, no header (the header lives in
     // the post template). Refactored out of newsFormatRollup; byte-identical lines.
+    // Classic-bullet title: the raw headline, unless it is missing or is itself
+    // just an address (some sitemaps/feeds carry the URL as the title). A
+    // URL-as-title plus the links line underneath posts as bare links with no
+    // words — so fall back to the de-slugged subtitle words instead (which now
+    // strip bare domains too, so the context never feeds one back to the model).
+    function newsClassicTitle(it) {
+      var raw = String((it && it.title) || '').trim();
+      if (raw) {
+        var probe = newsDeSlug(raw);
+        if (probe.replace(/[^a-z0-9]/ig, '').length >= 2) return raw.slice(0, 140);
+      }
+      return newsSubtitle(it);
+    }
     function newsClassicBody(items, max, kind) {
       items = (Array.isArray(items) ? items : []).slice(0, Math.max(1, Math.min(10, max || 5)));
       if (!items.length) return '';
       var lines = [];
       items.forEach(function (it) {
-        lines.push('• ' + (it.title || it.url).slice(0, 140));
+        lines.push('• ' + newsClassicTitle(it));
         lines.push(it.url);
         if (kind === NEWS_KIND_POD && it && it.audio && it.audio !== it.url) lines.push(it.audio);
       });
@@ -5102,6 +5903,7 @@
       t = t.replace(/<https?:\/\/[^>\s]+>/gi, ' ');
       t = t.replace(/https?:\/\/[^\s)'"<>]+/gi, ' ');
       t = t.replace(/(^|[\s(>"'])www\.[^\s)'"<>]+/gi, '$1 ');
+      t = t.replace(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s)'"<>]*)?/gi, ' ');
       return t;
     }
     function newsDeSlug(s) {
@@ -5120,7 +5922,11 @@
     }
     function newsSubtitle(it) {
       var title = String((it && it.title) || '').trim();
-      var words = title ? newsDeSlug(title) : newsSlugTail((it && it.url) || '');
+      var words = '';
+      if (title) {
+        words = newsDeSlug(title);
+        if (words.replace(/[^a-z0-9]/ig, '').length < 2) words = newsSlugTail((it && it.url) || '');
+      } else words = newsSlugTail((it && it.url) || '');
       return (words || 'untitled story').slice(0, 140);
     }
     // Post-compose hygiene: strip any link the model emitted anyway (copied
@@ -5134,6 +5940,7 @@
       s = s.replace(/<https?:\/\/[^>\s]+>/gi, '');
       s = s.replace(/https?:\/\/[^\s)'"<>]+/gi, '');
       s = s.replace(/(^|[\s(>"'])www\.[^\s)'"<>]+/gi, '$1');
+      s = s.replace(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s)'"<>]*)?/gi, '');
       s = s.split('\n').map(function (ln) {
         return ln.replace(/[ \t]+/g, ' ').trim().replace(/\(\s*\)/g, '').replace(/\[\s*\]/g, '').trim();
       }).join('\n');
@@ -5186,7 +5993,7 @@
       var prompt = newsResolveItemPrompt(feed);
       var cadence = newsCadence(feed && feed.intervalMs);
       function classic() {
-        return { text: newsApplyTemplate(tpl, { feed: name, date: day, count: list.length, body: newsClassicBody(list, n, kind) }), posted: list.slice() };
+        return { text: newsApplyTemplate(tpl, { feed: name, date: day, count: list.length, body: newsClassicBody(list, n, kind) }), posted: list.slice(), voice: 'classic' };
       }
       if (!prompt || !list.length || typeof cfg.newsFn !== 'function') return Promise.resolve(classic());
       // Per-story voice: one AI pass per headline (more room per story), URLs
@@ -5217,13 +6024,16 @@
           var url = String((it && it.url) || '');
           var shaped = { title: String((it && it.title) || url).slice(0, 160), url: url, audio: String((it && it.audio) || ''), duration: String((it && it.duration) || ''), desc: String((it && it.desc) || '').slice(0, 300) };
           var links = newsBlockLinks(it);
-          if (blurbs[i]) blocks.push({ it: shaped, block: blurbs[i] + (links ? '\n' + links : '') });
-          else { fallbacks++; blocks.push({ it: shaped, block: '• ' + String((it && it.title) || url).slice(0, 140) + (links ? '\n' + links : '') }); }
+          if (blurbs[i]) { shaped.ai = true; blocks.push({ it: shaped, block: blurbs[i] + (links ? '\n' + links : '') }); }
+          else { fallbacks++; blocks.push({ it: shaped, block: '• ' + newsClassicTitle(it) + (links ? '\n' + links : '') }); }
         });
         var packed = newsPackPost(tpl, { feed: name, date: day }, blocks);
         if (!packed.posted.length || !packed.body) return classic();
+        var aiKept = 0;
+        packed.posted.forEach(function (p) { if (p && p.ai) aiKept++; });
+        var voice = (aiKept >= packed.posted.length) ? 'ai' : ((aiKept <= 0) ? 'classic' : 'mixed');
         if (fallbacks || packed.posted.length < list.length) log('[chloe.news] voice composed ' + packed.posted.length + '/' + list.length + ' stories' + (fallbacks ? ' (' + fallbacks + ' classic fallback)' : '') + (packed.posted.length < list.length ? ', ' + (list.length - packed.posted.length) + ' deferred (post full)' : ''));
-        return { text: newsApplyTemplate(tpl, { feed: name, date: day, count: packed.posted.length, body: packed.body }), posted: packed.posted };
+        return { text: newsApplyTemplate(tpl, { feed: name, date: day, count: packed.posted.length, body: packed.body }), posted: packed.posted, voice: voice };
       });
     }
     function newsFeedsForHere() {
@@ -5328,7 +6138,8 @@
           if (!composed || !composed.text) return { error: 'compose failed' };
           var posted = (composed.posted && composed.posted.length) ? composed.posted : got.items.slice(0, n);
           return { feed: feed, text: composed.text, urls: posted.map(function (x) { return x.url; }),
-                   items: posted.map(function (x) { return { title: String(x.title || x.url).slice(0, 160), url: x.url, audio: String(x.audio || ''), duration: String(x.duration || ''), desc: String(x.desc || '').slice(0, 300) }; }) };
+                   items: posted.map(function (x) { return { title: String(x.title || x.url).slice(0, 160), url: x.url, audio: String(x.audio || ''), duration: String(x.duration || ''), desc: String(x.desc || '').slice(0, 300) }; }),
+                   voice: composed.voice || 'classic' };
         });
       });
     }
@@ -5394,36 +6205,36 @@
           return newsRunFeed(f, seen).then(function (out) {
             if (!out || out.error) {
               var why = (out && out.error) || 'fetch failed';
-              newsDiagRecord(st, id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: String(why).slice(0, 160) }, false);
+              newsDiagRecord(st, id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: String(why).slice(0, 160), lastVoice: '' }, false);
               return store.set(NEWS_KEY, st).then(function () { return done({ ok: false, reason: why }); });
             }
             if (!out.text) {
-              newsDiagRecord(st, id, { lastResult: 'nothing', lastAt: now, lastCount: 0, lastError: '' }, true);
+              newsDiagRecord(st, id, { lastResult: 'nothing', lastAt: now, lastCount: 0, lastError: '', lastVoice: '' }, true);
               return store.set(NEWS_KEY, st).then(function () { return done({ ok: true, ran: 'nothing', detail: 'checked — nothing new' }); });
             }
             var n = (out.items || []).length;
             if (cfg.newsReview) return newsEnqueue(f, out, st, now).then(function (r) {
               if (r && r.queued) {
-                newsDiagRecord(st, id, { lastResult: 'queued', lastAt: now, lastCount: n, lastError: '' }, false);
+                newsDiagRecord(st, id, { lastResult: 'queued', lastAt: now, lastCount: n, lastError: '', lastVoice: out.voice || '' }, false);
                 return store.set(NEWS_KEY, st).then(function () { return done({ ok: true, ran: 'queued', detail: 'queued for review (' + n + ' items) — see Setup → News queue' }); });
               }
-              newsDiagRecord(st, id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: 'enqueue failed' }, false);
+              newsDiagRecord(st, id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: 'enqueue failed', lastVoice: '' }, false);
               return store.set(NEWS_KEY, st).then(function () { return done({ ok: false, reason: 'enqueue failed' }); });
             });
             return newsPostComposed(f, out, st, now).then(function (r) {
               if (r && r.posted) {
-                newsDiagRecord(st, id, { lastResult: 'posted', lastAt: now, lastCount: (out.urls || []).length, lastError: '' }, false);
+                newsDiagRecord(st, id, { lastResult: 'posted', lastAt: now, lastCount: (out.urls || []).length, lastError: '', lastVoice: out.voice || '' }, false);
                 return store.set(NEWS_KEY, st).then(function () { return done({ ok: true, ran: 'posted', detail: 'posted rollup (' + (out.urls || []).length + ' items)' }); });
               }
               if (r && r.held) {
-                newsDiagRecord(st, id, { lastResult: 'held', lastAt: now, lastCount: n, lastError: 'held by policy' }, false);
+                newsDiagRecord(st, id, { lastResult: 'held', lastAt: now, lastCount: n, lastError: 'held by policy', lastVoice: out.voice || '' }, false);
                 return store.set(NEWS_KEY, st).then(function () { return done({ ok: true, ran: 'held', detail: 'held for approval — approve with ' + cfg.commandPrefix + ' approve' }); });
               }
               if (r && r.denied) {
-                newsDiagRecord(st, id, { lastResult: 'denied', lastAt: now, lastCount: n, lastError: 'denied by policy' }, false);
+                newsDiagRecord(st, id, { lastResult: 'denied', lastAt: now, lastCount: n, lastError: 'denied by policy', lastVoice: out.voice || '' }, false);
                 return store.set(NEWS_KEY, st).then(function () { return done({ ok: true, ran: 'denied', detail: 'denied by policy' }); });
               }
-              newsDiagRecord(st, id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: 'send failed' }, false);
+              newsDiagRecord(st, id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: 'send failed', lastVoice: '' }, false);
               return store.set(NEWS_KEY, st).then(function () { return done({ ok: false, reason: 'send failed' }); });
             });
           }).then(function (r) { return newsHeartbeat().then(function () { return r; }); });
@@ -5663,37 +6474,37 @@
                 if (!out || out.error) {   // fetch/compose failed — interval clock untouched, retries next poll
                   var why = (out && out.error) || 'fetch failed';
                   log('[chloe.news] feed "' + f.id + '" failed (' + why + ')');
-                  newsDiagRecord(st, f.id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: String(why).slice(0, 160) }, false);
+                  newsDiagRecord(st, f.id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: String(why).slice(0, 160), lastVoice: '' }, false);
                   failed.push({ id: f.id, error: why });
                   return store.set(NEWS_KEY, st);
                 }
                 if (!out.text) {   // nothing new: advance the clock anyway (hourly cadence, not catch-up spam)
                   log('[chloe.news] feed "' + f.id + '" — nothing new');
-                  newsDiagRecord(st, f.id, { lastResult: 'nothing', lastAt: now, lastCount: 0, lastError: '' }, true);
+                  newsDiagRecord(st, f.id, { lastResult: 'nothing', lastAt: now, lastCount: 0, lastError: '', lastVoice: '' }, true);
                   nothing.push(f.id);
                   return store.set(NEWS_KEY, st);
                 }
                 if (cfg.newsReview) return newsEnqueue(f, out, st, now).then(function (r) {
                   if (r && r.queued) {
-                    newsDiagRecord(st, f.id, { lastResult: 'queued', lastAt: now, lastCount: (out.items || []).length, lastError: '' }, false);
+                    newsDiagRecord(st, f.id, { lastResult: 'queued', lastAt: now, lastCount: (out.items || []).length, lastError: '', lastVoice: out.voice || '' }, false);
                     queued.push(f.id);
                   } else {
-                    newsDiagRecord(st, f.id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: 'enqueue failed' }, false);
+                    newsDiagRecord(st, f.id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: 'enqueue failed', lastVoice: '' }, false);
                     failed.push({ id: f.id, error: 'enqueue failed' });
                   }
                 });
                 return newsPostComposed(f, out, st, now).then(function (r) {
                   if (r && r.posted) {
-                    newsDiagRecord(st, f.id, { lastResult: 'posted', lastAt: now, lastCount: (out.urls || []).length, lastError: '' }, false);
+                    newsDiagRecord(st, f.id, { lastResult: 'posted', lastAt: now, lastCount: (out.urls || []).length, lastError: '', lastVoice: out.voice || '' }, false);
                     fired.push(f.id);
                   } else if (r && r.held) {
-                    newsDiagRecord(st, f.id, { lastResult: 'held', lastAt: now, lastCount: (out.urls || []).length, lastError: 'held by policy' }, false);
+                    newsDiagRecord(st, f.id, { lastResult: 'held', lastAt: now, lastCount: (out.urls || []).length, lastError: 'held by policy', lastVoice: out.voice || '' }, false);
                     held.push(f.id);
                   } else if (r && r.denied) {
-                    newsDiagRecord(st, f.id, { lastResult: 'denied', lastAt: now, lastCount: (out.urls || []).length, lastError: 'denied by policy' }, false);
+                    newsDiagRecord(st, f.id, { lastResult: 'denied', lastAt: now, lastCount: (out.urls || []).length, lastError: 'denied by policy', lastVoice: out.voice || '' }, false);
                     denied.push(f.id);
                   } else {
-                    newsDiagRecord(st, f.id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: 'send failed' }, false);
+                    newsDiagRecord(st, f.id, { lastResult: 'failed', lastAt: now, lastCount: 0, lastError: 'send failed', lastVoice: '' }, false);
                     failed.push({ id: f.id, error: 'send failed' });
                   }
                   return store.set(NEWS_KEY, st);
@@ -5816,8 +6627,12 @@
     }
     // Semantic: ONE gated LLM pass over one overdue person's facts. The page may only MERGE or DROP;
     // the engine re-validates every returned fact traces to an input (no invention survives).
+    var consolidateFnWarned = false;   // F7: one-time warn when the shell omits consolidateFn
     function consolidateSemantic() {
-      if (typeof cfg.consolidateFn !== 'function') return Promise.resolve(null);
+      if (typeof cfg.consolidateFn !== 'function') {
+        if (!consolidateFnWarned) { consolidateFnWarned = true; log('[chloe.sleep] consolidateFn is not wired — semantic pass skipped, facts never consolidate (suppressing repeats)'); }
+        return Promise.resolve(null);
+      }
       return getRoster().then(function (roster) {
         var due = null, oldest = Infinity;
         roster.forEach(function (p) {
@@ -6517,6 +7332,11 @@
                       return (now2 - last2 >= (cfg.paceMinAIIntervalMs || 90000));   // TEST only; the chosen pass records via markRan
                     }
                     function markRan(name) { paceLastAI[name] = clock.now(); }   // stamp the pass that actually ran
+                    // F6 verdict: the CHOSEN pass stamps its pace floor BEFORE running — a failed
+                    // or empty-handed pass still consumes its floor (intended backoff, anti
+                    // cost-multiplier: it can't re-fire every poll; consistent with rollupFreshness,
+                    // where a pass that ran but wrote nothing counts as "checked"). The aipass
+                    // ledger is record-only and never gates, so there is no double suppression.
                     // One gated AI pass per poll. Collect the DUE candidates in priority order (each
                     // with its run thunk + a base priority), then let the attention manager pick which
                     // one runs (DESIGN-attention.md). attentionManager OFF -> candidates[0] (this exact
@@ -6562,22 +7382,22 @@
                   function finishPoll() {
                     pollCount++;
                     var tail = refreshPace().then(function () { return summary; });   // pace core: refresh the rhythm cache once per poll
-                    if (memOn && cfg.workingMemory) { tail = tail.then(function () { return workSync(summary._sumText || null).then(function (w) { if (w && (w.topic || (w.participants && w.participants.length))) summary.workspace = { topic: w.topic, participants: (w.participants || []).length }; return summary; }); }); }
+                    if (memOn && cfg.workingMemory) { tail = tail.then(function () { return workSync(summary._sumText || null).then(function (w) { if (w && (w.topic || (w.participants && w.participants.length))) summary.workspace = { topic: w.topic, participants: (w.participants || []).length }; return summary; }, function (e) { log('[chloe.work] workspace sync failed (' + ((e && e.message) || e) + ')'); return summary; }); }); }
                     if (memOn && cfg.workingMemory) {   // record its notable actions this poll into the workspace decision ring
                       var did = [];
                       if (summary.replied) did.push('replied to ' + summary.replied);
                       if (summary.volunteered) did.push('spoke up unprompted');
                       if (summary.greeted) did.push('greeted ' + summary.greeted);
-                      if (did.length) tail = tail.then(function () { var c = Promise.resolve(); did.forEach(function (d) { c = c.then(function () { return noteDecision(d); }); }); return c.then(function () { return summary; }); });
+                      if (did.length) tail = tail.then(function () { var c = Promise.resolve(); did.forEach(function (d) { c = c.then(function () { return noteDecision(d); }); }); return c.then(function () { return summary; }, function (e) { log('[chloe.work] decision ring write failed (' + ((e && e.message) || e) + ')'); return summary; }); });
                     }
                     var sweepDueByCadence = cfg.reactionSweepEveryPolls > 0 && (pollCount % cfg.reactionSweepEveryPolls) === 0;
                     var sweepDueByActivity = lastPollIngested;   // reactions cluster seconds after fresh messages
                     lastPollIngested = (summary.ingested || 0) > 0;
                     if (memOn && cfg.reactionTracking && (sweepDueByCadence || sweepDueByActivity)) {
-                      tail = tail.then(function () { return reactionSweep().then(function (n) { if (n) { summary.reactionSweep = n; log('[chloe.react] sweep scored ' + n + ' message(s)'); } return summary; }); });
+                      tail = tail.then(function () { return reactionSweep().then(function (n) { if (n) { summary.reactionSweep = n; log('[chloe.react] sweep scored ' + n + ' message(s)'); } return summary; }, function (e) { log('[chloe.react] sweep failed (' + ((e && e.message) || e) + ')'); return summary; }); });
                     }
                     if (memOn && cfg.maintenanceEveryPolls > 0 && (pollCount % cfg.maintenanceEveryPolls) === 0) {
-                      tail = tail.then(function () { return quietSweep().then(function (n) { if (n) { summary.quieted = n; log('[chloe.T5] quiet-sweep demoted ' + n + ' user(s)'); } if (quietSweep._archived) { summary.archived = quietSweep._archived; log('[chloe.archive] archived ' + quietSweep._archived + ' long-cold user(s)'); } return summary; }); });
+                      tail = tail.then(function () { return quietSweep().then(function (n) { if (n) { summary.quieted = n; log('[chloe.T5] quiet-sweep demoted ' + n + ' user(s)'); } if (quietSweep._archived) { summary.archived = quietSweep._archived; log('[chloe.archive] archived ' + quietSweep._archived + ' long-cold user(s)'); } return summary; }, function (e) { log('[chloe.T5] quiet-sweep failed (' + ((e && e.message) || e) + ')'); return summary; }); });
                     }
                     return tail;
                   }
@@ -7264,8 +8084,10 @@
             if (score > bestScore) { bestScore = score; best = sk; }
           });
           if (!best) return null;
-          var text = 'Server knowledge (' + best.name + ', saved by the mods - trusted reference): ' + best.text;
-          return textTokens(text);
+          var body = skillBody(best.text);
+          var scopeTag = skillScope(best.text) ? ' [' + skillScope(best.text) + ']' : '';
+          var text = 'Server knowledge (' + best.name + scopeTag + ', saved by the mods - trusted reference): ' + body;
+          return noteSkillFired(best.name).then(function () { return textTokens(text); }, function () { return textTokens(text); });
         });
       } });
     
@@ -7797,7 +8619,9 @@
       });
     }
     function deliberate() {
-      return deliberateDue().then(function (due) {
+      // Due-stage reads (idle/affect/store) must never throw, sync or async: wrap
+      // so a sync store throw becomes a rejection the catch below logs.
+      return Promise.resolve().then(deliberateDue).then(function (due) {
         if (!due) return null;
         return deliberateSeed().then(function (seed) {
           if (!seed) return null;
@@ -7838,7 +8662,16 @@
             });
           });
         });
-      }, function () { return null; });
+      }).catch(function (e) {
+        // Contain (lull/checkin precedent): a failed think-loop must not kill the
+        // poll. Ledger still records it — tracked sees null and stays quiet.
+        // NOTE: trailing .catch, not a two-arg .then fail handler — the latter
+        // only fires for the RECEIVER's rejection, never for failures that arise
+        // INSIDE the success callback (spec). The think-loop fails inside.
+        var msg = ((e && e.message) || e);
+        log('[chloe.think] deliberation failed (' + msg + ')');
+        return noteAiPass('deliberate', 'failed', msg).then(function () { return null; });
+      });
     }
     function bumpDelib(result) { return store.set(DELIB_KEY, { lastAt: clock.now() }).then(function () { return result; }); }
     // Write the synthesis through an EXISTING writer, re-validated. Insight -> the subject person's
@@ -8727,6 +9560,10 @@
     function updateConfig(patch) {
       if (!patch || typeof patch !== 'object') return;
       Object.keys(patch).forEach(function (k) { if (LIVE_PATCHABLE.indexOf(k) >= 0) cfg[k] = patch[k]; });
+      // engageMode is read from the closure var (not cfg) everywhere on the hot path,
+      // so a live patch must sync it too — otherwise panel saves look applied in status
+      // while the running engine keeps the old behavior until rebuild (L1 stale-closure).
+      if (patch.engageMode === 'locked' || patch.engageMode === 'open' || patch.engageMode === 'normal') engageMode = patch.engageMode;
     }
 
     // Self-rescue surface: stuckInfo describes the locks, rescueStuck clears them (manual panel
@@ -8821,7 +9658,7 @@
       newsFilterItems: newsFilterItems, newsFormatRollup: newsFormatRollup, recentTranscriptTexts: recentTranscriptTexts,
       newsClassicBody: newsClassicBody, newsApplyTemplate: newsApplyTemplate, newsComposeText: newsComposeText,
       newsResolveItemPrompt: newsResolveItemPrompt, newsResolveTemplate: newsResolveTemplate, newsPackPost: newsPackPost, newsItemLine: newsItemLine,
-      newsSubtitle: newsSubtitle, newsCleanBlurb: newsCleanBlurb,
+      newsSubtitle: newsSubtitle, newsCleanBlurb: newsCleanBlurb, newsClassicTitle: newsClassicTitle,
       newsKindOf: newsKindOf, newsKindEmoji: newsKindEmoji, newsKindLabel: newsKindLabel, newsCadence: newsCadence,
       newsOwnSig: newsOwnSig, newsMarkerLine: newsMarkerLine,
       addTrust: addTrust, creditPositiveReactions: creditPositiveReactions, replyPriority: replyPriority,
@@ -8829,7 +9666,7 @@
       seedCharacterMemories: seedCharacterMemories, clearCharacterMemories: clearCharacterMemories,
       workLoad: workLoad, workSync: workSync, noteDecision: noteDecision,
       deliberate: deliberate, deliberateDue: deliberateDue, deliberateSeed: deliberateSeed,
-      getSelfIntents: getSelfIntents, scheduleSelfIntent: scheduleSelfIntent, dueSelfIntent: dueSelfIntent,
+      getSelfIntents: getSelfIntents, scheduleSelfIntent: scheduleSelfIntent, dueSelfIntent: dueSelfIntent, consumeSelfIntent: consumeSelfIntent,
       consolidateStructural: consolidateStructural, consolidateSemantic: consolidateSemantic, channelIsIdle: channelIsIdle,
       currentDebounce: currentDebounce, silenceZ: silenceZ, paceIsQuiet: paceIsQuiet, paceReady: paceReady, refreshPace: refreshPace, computeNextDelay: computeNextDelay,
       affectLoad: affectLoad, affectNudge: affectNudge, affectTick: affectTick, affectOnUserMessage: affectOnUserMessage, affectOnContent: affectOnContent,
@@ -8841,6 +9678,9 @@
       describeJobs: describeJobs,
       getPersonaNote: getPersonaNote,
       clearPersonaNote: clearPersonaNote,
+      getSkills: getSkills, addSkill: addSkill, dropSkill: dropSkill, noteSkillFired: noteSkillFired,
+      skillScope: skillScope, skillBody: skillBody, todoIsBlocked: todoIsBlocked, parseTodoMarker: parseTodoMarker, findTokens: findTokens, findScore: findScore, splitPipe: splitPipe,
+      listSkillCatalog: listSkillCatalog, runSkill: runSkill, builtinSkillMeta: builtinSkillMeta,
       purge: purge,
       getModLog: getModLog,
       verifyModLog: verifyModLog,
