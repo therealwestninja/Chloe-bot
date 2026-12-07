@@ -2747,6 +2747,7 @@ console.log('ham band reflector ready');
   var lastThoughtsFeeds = null;   // last thoughtsFeeds map from status; null = old engine (no thoughts feed)
   var lastBackfillDone = null;   // last backfillDone map from status; null = old engine (backfill row controls hide)
   var lastBackfillOn = false;   // global backfill driver flag from status (a per-row pull re-arms it)
+  var lastBackfillArmed = null;   // last backfillArmed map from status; null = old engine (falls back to the global flag)
   var lastNewsFeeds = null;   // last newsFeeds array from status; null = old engine (no news feeds)
   var lastNewsReview = null;   // last newsReview flag from status; null = old engine (no review queue)
   var lastNewsQueue = {};   // last listNewsQueue map: channelId -> [entries]
@@ -2831,6 +2832,7 @@ console.log('ham band reflector ready');
     lastThoughtsFeeds = (s && s.thoughtsFeeds) || null;   // absent = old engine (thoughts boxes hide)
     lastBackfillDone = (s && s.backfillDone) || null;   // absent = old engine (backfill row controls hide)
     lastBackfillOn = !!(s && s.backfill);   // global driver (a per-row pull re-arms it)
+    lastBackfillArmed = (s && s.backfillArmed) || null;   // B12: per-channel pull arms (absent = old engine, use the global flag)
     lastNewsFeeds = (s && ('newsFeeds' in s)) ? (s.newsFeeds || []) : null;   // absent = old engine (news boxes hide)
     lastNewsReview = (s && ('newsReview' in s)) ? !!s.newsReview : null;   // absent = old engine (queue shows the engine note)
     renderChanList();
@@ -2887,16 +2889,16 @@ console.log('ham band reflector ready');
     });
   }
   // Per-channel history pull (immediate send, chanSetGate precedent): clears
-  // this channel's done flag + walk checkpoint and re-arms the driver, so the
-  // next polls walk ONLY this channel's history (siblings already done stay
-  // skipped). Old engines hide the row controls outright (see paint below).
+  // this channel's done flag + walk checkpoint and arms ONLY this channel, so
+  // the next polls walk just its history — siblings (DMs included) stay
+  // untouched. Old engines hide the row controls outright (see paint below).
   function paintChanBackfill(id, btn, stateEl) {
     var show = !!lastBackfillDone;   // null = old engine without the backfillDone map
     if (btn) btn.hidden = !show;
     if (stateEl) stateEl.hidden = !show;
     if (!show) return;
     var done = !!lastBackfillDone[id];
-    var running = !done && !!lastBackfillOn;
+    var running = !done && (lastBackfillArmed ? !!lastBackfillArmed[id] : !!lastBackfillOn);   // B12: only the armed row spins
     if (btn) { btn.textContent = done ? 'Backfill again' : 'Backfill'; btn.disabled = running; }
     if (stateEl) stateEl.textContent = done ? 'history pulled' : (running ? 'pulling history…' : 'history not pulled yet');
   }

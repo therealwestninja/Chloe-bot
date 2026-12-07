@@ -1771,10 +1771,15 @@ function __chloeWire(Shell) {
     if (!chanGate(chId, 'read')) return Promise.resolve();   // blind channel: no reads of any kind
     var memOn = chanGate(chId, 'remember');   // goldfish channel: nothing to write to, so no history/member/anchor reads
     var jobs = Promise.resolve();
-    if (memOn && cfgGet('backfill', false) && !cfgGet('backfillDone:' + chId, false)) {
+    // B12: per-channel pull arms — a Backfill click arms ONLY its own row (siblings, DMs included,
+    // stay untouched). The legacy global flag still drains as a fallback so an in-flight pre-fix
+    // backlog finishes instead of stranding.
+    var backfillArmed = !!cfgGet('backfillArm:' + chId, false);
+    var backfillGlobal = !!cfgGet('backfill', false);
+    if (memOn && !cfgGet('backfillDone:' + chId, false) && (backfillArmed || backfillGlobal)) {
       jobs = jobs.then(function () {
         return eng.backfillStep(function (before, limit) { return transport.getMessagesBefore(chId, before, limit); })
-          .then(function (r) { if (r) { if (!r.done) pushEvent('backfill', r); else { cfgSet('backfillDone:' + chId, true); var allDone = channelList().every(function (c) { return cfgGet('backfillDone:' + c, false); }); if (allDone) cfgSet('backfill', false); console.log('[chloe.T5] backfill complete (' + chId + '): ' + r.ingested + ' msgs over ' + r.pages + ' page(s)'); pushEvent('backfill', r); } } }, function () {});
+          .then(function (r) { if (r) { if (!r.done) pushEvent('backfill', r); else { cfgSet('backfillDone:' + chId, true); try { GM_deleteValue(NS + 'cfg:backfillArm:' + chId); } catch (eArm) {} var allDone = channelList().every(function (c) { return cfgGet('backfillDone:' + c, false); }); var anyArmed = channelList().some(function (c) { return !!cfgGet('backfillArm:' + c, false); }); if (allDone && !anyArmed) cfgSet('backfill', false); console.log('[chloe.T5] backfill complete (' + chId + '): ' + r.ingested + ' msgs over ' + r.pages + ' page(s)'); pushEvent('backfill', r); } } }, function () {});
       });
     }
     maintTick++;
@@ -1979,6 +1984,7 @@ function __chloeWire(Shell) {
       botRoleIds: cfgGet('botRoleIds', []), addressMode: cfgGet('addressMode', 'both'), volunteer: !!cfgGet('volunteer', false), volunteerProbability: cfgGet('volunteerProbability', 1), volunteerWhitelistOnly: !!cfgGet('volunteerWhitelistOnly', false), volunteerWhitelist: cfgGet('volunteerWhitelist', []), judgeReactions: cfgGet('judgeReactions', null),
       greet: !!cfgGet('greet', true), memberCheck: !!cfgGet('memberCheck', false), backfill: !!cfgGet('backfill', false),
       backfillDone: chanMap(function (c) { return !!cfgGet('backfillDone:' + c, false); }),
+      backfillArmed: chanMap(function (c) { return !!cfgGet('backfillArm:' + c, false); }),   // B12: per-channel pull arms (sibling channels stay untouched)
       dmReplies: !!cfgGet('dmReplies', true),
       publicChannels: [primaryChannel()].concat(cfgGet('channels', []) || []).filter(Boolean),
       dmChannels: declaredDmChannels(),
@@ -2610,7 +2616,7 @@ function __chloeWire(Shell) {
         if (!be) return Promise.resolve({ ok: false, reason: 'no engine for that channel' });
         if (typeof be.resetBackfill !== 'function') return Promise.resolve({ ok: false, reason: 'backfill needs a current engine (Stop + Start the bot to load it)' });
         return Promise.resolve(be.resetBackfill()).then(function () {
-          cfgSet('backfill', true); patchEngines({ backfill: true });
+          cfgSet('backfillArm:' + chB, true);   // B12: arm ONLY this channel — no global re-arm, no sibling fan-out
           return { ok: true, value: { channelId: chB, backfill: true } };
         });
       }
@@ -3332,6 +3338,7 @@ function __chloeWire(Shell) {
            'pending-reply:' + ch, 'runlock:' + ch, 'poll:' + ch, 'procmode:' + ch,
            'modlog', 'backfill:' + ch, 'blocklist'].forEach(function (k) { GM_deleteValue(NS + pfx + k); });
           GM_deleteValue(NS + 'cfg:backfillDone:' + ch);
+          GM_deleteValue(NS + 'cfg:backfillArm:' + ch);   // B12: a reset clears pending per-channel pulls too
         });
       });
     });
@@ -3415,6 +3422,12 @@ function __chloeWire(Shell) {
       ['engageMode:', 'channelLang:', 'thoughtsFeed:'].forEach(function (p) {
         var v = GM_getValue(NS + 'cfg:' + p + ch, null);
         if (v != null) cfg[p + ch] = v;
+      });
+      // B12: per-channel backfill flags (booleans only) — without these a restore
+      // with the global flag on re-walks every channel from scratch.
+      ['backfillDone:', 'backfillArm:'].forEach(function (p) {
+        var bv = GM_getValue(NS + 'cfg:' + p + ch, null);
+        if (bv === true || bv === false) cfg[p + ch] = bv;
       });
       var cg = GM_getValue(NS + 'cfg:chanGate:' + ch, null);
       if (cg && typeof cg === 'object' && !Array.isArray(cg) && (cg.speak === false || cg.read === false || cg.remember === false)) cfg['chanGate:' + ch] = cg;
@@ -3507,6 +3520,8 @@ function __chloeWire(Shell) {
         if (mPC[1] === 'thoughtsFeed') { if (/^\d{15,25}$/.test(String(src[k] || ''))) cfg[k] = String(src[k]); else dropped.push('cfg:' + k); return; }
         dropped.push('cfg:' + k); return;
       }
+      var mBF = k.match(/^(backfillDone|backfillArm):(\d{15,25})$/);   // B12: per-channel backfill flags (booleans only, else drop)
+      if (mBF) { if (typeof src[k] === 'boolean') cfg[k] = src[k]; else dropped.push('cfg:' + k); return; }
       // AV-R4: snake_case tolerant match for BACKUP_CFG_KEYS (unknowns still drop).
       if (!allowed[k]) { var __tk = tolerantCfgKey(k, allowed); if (__tk) k = __tk; }
       if (k === 'token' || !allowed[k]) { dropped.push('cfg:' + k); return; }   // never the token, never unknown keys

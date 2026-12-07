@@ -4703,6 +4703,8 @@
     function ingestHistorical(msg) {
       var id = msg.author.id;
       if (cfg.botUserId && id === cfg.botUserId) return Promise.resolve();
+      // B14: foreign-bot history forms NO memory either (backfill + cold-start replays funnel here).
+      if (msg && msg.author && msg.author.bot) return Promise.resolve();
       // ethereal users learn nothing from history either; and even for a user who has since done
       // `remember me`, never reach back across their forget-floor and resurrect erased lines.
       return isEthereal(id).then(function (eth) {
@@ -11332,6 +11334,11 @@ function execCommand(modId, c) {
       return chain.then(function () { return expanded; });
     }
     function ingestOne(msg, ring, indexSet, touched) {      // permanent tombstone gate: a blocked author is invisible to ingestion forever
+      // B14: foreign bots form NO memory — no partition, no facts/episodes/summary contribution, no
+      // familiarity. The loop damper (noteAuthorForLoop) + converse observe still see bots upstream,
+      // so room rhythm stays truthful; only the roster path stops learning them. Own id never reaches
+      // here (filtered from incoming), so any author.bot here is foreign.
+      if (msg && msg.author && msg.author.bot) return Promise.resolve(null);
       return Promise.resolve(blockStore().get(BLOCK_KEY)).then(function (bl) {
         if (isBlockedSync(bl, msg.author.id, msg.author.username)) return null;
         // ethereal (GDPR): a forgotten user forms NO memory in this bucket — no partition, no roster,
@@ -11690,7 +11697,14 @@ function execCommand(modId, c) {
                     if (!keep.length) return null;
                     return Promise.resolve(store.get(OWNLINE_KEY)).then(function (own) {
                       own = Array.isArray(own) ? own : [];
-                      keep.forEach(function (m) { own.push({ text: String(m.content).slice(0, 400), ts: snowflakeTime(m.id) || clock.now() }); });
+                      // B13-O1: strip URLs at write (mirror newsOwnSig) so own-post links never reach the
+                      // reply transcript via the ownlines ring. Words survive; a link-only post leaves
+                      // no (empty) line. The news sig-match above already ran on original content.
+                      keep.forEach(function (m) {
+                        var t = String(m.content || '').replace(/https?:\/\/\S+/gi, '').replace(/\s+/g, ' ').trim();
+                        if (!t) return;
+                        own.push({ text: t.slice(0, 400), ts: snowflakeTime(m.id) || clock.now() });
+                      });
                       if (own.length > (cfg.ownLinesMax || 12)) own = own.slice(-(cfg.ownLinesMax || 12));
                       return store.set(OWNLINE_KEY, own);
                     });
