@@ -123,7 +123,12 @@
                                      //   when absent, a deterministic rewrite (resolution/detail/add/style) is used
       // ---- auto-moderation (off unless autoMod + rules supplied) ----
       autoMod: false,         // apply rule-based moderation with no mod present
-      autoModRules: [],       // [{ pattern, type:'text'|'regex'|'confusables'|'link', action:'ignore'|'timeout'|'softban'|'warn', durationMs?, reason? }]
+      autoModRules: [],       // [{ pattern, type:'text'|'regex'|'confusables'|'link'|'domain'|'sensitive', action:'ignore'|'timeout'|'softban'|'warn', durationMs?, reason? }]
+      linkAllow: [],          // R2: link allow-list, canonical "domain[/path]" strings exempting domain-rule matches
+      inviteBlock: { on: false, bypass: [] },
+      karma: { on: false, add: [], del: [], block: [] },
+      starboard: { channel: '', threshold: 5, emote: '\u2b50', karmaGain: 3 },   // P2: karma awards (off until emotes tracked)   // R6: invite-block toggle + bypass user ids (toggle over the R2 matcher, not a materialized rule)
+      counting: { on: false, base: 10 },   // P5: counting game (multi-base, per-channel ingest; off by default)
       // C1: strike ladder. A 'warn' action (rule or !chloe warn) increments a per-user strike count
       // that walks this reversible ladder by index (capped at the last step); strikes decay over time.
       strikeLadder: [
@@ -207,8 +212,10 @@
       // everyone in the channel — the "stream" mode; addressing no longer required).
       engageMode: 'normal',
       // #12: scheduled proactive beats — light, activity-gated time-based presence (lrrbot timers).
-      // Each beat: { id, intervalMs, text? | texts?[] | prompt?, activeWithinMs? }. Fires at most one
-      // per poll, only if the room has been active recently (won't talk to a dead/empty channel),
+      // Each beat: { id, intervalMs, text? | texts?[] | prompt?, activeWithinMs? } — or P15 cron form:
+      // { id, cron: "min hr dom mon dow", text? | texts?[] | prompt?, activeWithinMs? } (cron wins over
+      // intervalMs; 5 fields, no seconds, numbers only, e.g. "30 9 * * 1-5" = weekdays 09:30 bot time).
+      // Fires at most one per poll, only if the room has been active recently (won't talk to a dead/empty channel),
       // never during lockdown, never while it's already replying/painting.
       beats: [],
       beatActiveWithinMs: 1800000,  // a beat only fires if someone spoke within this window (30 min)
@@ -323,6 +330,12 @@
       // Mostly synthesized from signals it already has; only `topic` can cost a (reused) call.
       workingMemory: true,
       semanticInjections: [],   // arbitrary system/operator facts surfaced into context (DESIGN-semantic-inject.md): [{id,text,priority,ttlMs,at}]
+      // AV-R1: per-lane context budgets. Lanes group providers (e.g. recall); a lane cap
+      // degrades that lane's injections full->summary->bullet instead of dropping them.
+      // Operator convention (from the surveyed repo's per-script marker): a
+      // `[CONTEXT BUDGET: <lane>=<tokens>]` note maps to this object. Default {} = no
+      // caps = today's admission exactly. Live-patchable + backup-carried.
+      laneBudgets: {},
       cleanOutput: true,        // scrub model-mechanics noise from replies (DESIGN-clean.md): role-bleed, dangling tail, unbalanced fences
       globalStore: null,        // optional: a store at root prefix for keys shared across ALL channels (e.g. blocklist)
       isDM: false,              // true for a DM engine: it MERGES public facts (from globalStore) into context
@@ -412,6 +425,7 @@
       // Reply references: its text replies attach to the message they answer (Discord's native
       // reply threading), with the reply-ping suppressed. Pure clarity; replyReference:false to disable.
       replyReference: true,
+      checkinPing: true,   // P19: check-ins @mention the absentee; false = name-prefix only (the pings output gate still decides whether a mention notifies)
       // Reaction summon (README §Reactions): monkey-see-monkey-do — react to YOUR OWN message with
       // one of its own indicators and it treats it as an explicit address. Mods can summon its onto
       // anyone's message. All normal gates still apply (lockdown, moderation, cooldowns, budget).
@@ -462,6 +476,9 @@
       judgeMinConfidence: 0.6,     // below this, a reply/react decays to ignore
       judgeReactions: null,   // curated volunteer-reaction allowlist; null/undefined = DEFAULT_JUDGE_REACTIONS; [] = react-votes disabled
       judgeMaxReactions: 2,   // combo cap: the judge may vote at most this many emoji on one message
+      volunteerProbability: 1,   // P14: 0..1 chance a prefilter-passing message reaches the judge (1 = every one, today's behavior)
+      volunteerWhitelistOnly: false,   // P14: when true, only listed users' messages reach the judge (mods always count)
+      volunteerWhitelist: [],   // P14: user ids allowed through in whitelist-only mode (200-cap, snowflake-validated)
       // ---- T3 reversible moderation ----
       modList: [],            // author.ids allowed to issue in-channel commands (seeded by trusted surface)
       commandPrefix: '!chloe',// text-prefix command grammar (no slash under Adapter A)
@@ -704,6 +721,36 @@
       return Math.max(cfg.botLoopFloor, Math.pow(0.5, over));
     }
 
+    // ═══ AV-R2 — anti-repeat families ═══════════════════════════════════════════
+    // Exact-match anti-repeat (ownRecent 60-char prefixes) misses paraphrase loops:
+    // "Got it, adding that now" / "Got it, adding this now" sail through. Families
+    // hash the SHAPE (bag of content words + length bucket, order-free); dominance
+    // fires the note/skip. Determiners/pronouns are stopwords, so "adding that now"
+    // and "adding this now" share a family; extra content words split it (conservative:
+    // no drift, no false cousins).
+    var REPLY_FAMILY_STOP = { the: 1, a: 1, an: 1, and: 1, or: 1, but: 1, to: 1, of: 1, in: 1, on: 1, for: 1, with: 1, its: 1, it: 1, this: 1, that: 1, these: 1, those: 1, is: 1, are: 1, was: 1, be: 1, have: 1, has: 1, do: 1, does: 1, not: 1, no: 1, yes: 1, yeah: 1, yep: 1, nope: 1, you: 1, your: 1, i: 1, me: 1, my: 1, we: 1, our: 1, so: 1, just: 1, like: 1, well: 1, hey: 1, hi: 1, hello: 1, thanks: 1, thank: 1, please: 1, ok: 1, okay: 1, k: 1, lol: 1, haha: 1, oh: 1, ah: 1, um: 1, uh: 1, hmm: 1, got: 1, will: 1, can: 1, could: 1, would: 1, should: 1, there: 1, here: 1, what: 1, when: 1, all: 1, any: 1, now: 1, then: 1, than: 1, too: 1, very: 1, really: 1, also: 1, still: 1, even: 1, only: 1, own: 1, same: 1, such: 1, more: 1, most: 1, much: 1, many: 1, been: 1, being: 1, had: 1, having: 1, doing: 1, did: 1 };
+    function replyFamily(text) {
+      var s = String(text == null ? '' : text).toLowerCase();
+      s = s.replace(/<@!?\d+>|<#\d+>|<@&\d+>|@everyone|@here/g, ' ');
+      s = s.replace(/https?:\/\/\S+/g, ' ');
+      try { s = s.replace(/[\p{Extended_Pictographic}\u200d\ufe0f]/gu, ' '); } catch (e) { s = s.replace(/[^\x20-\x7e]/g, ' '); }
+      var toks = s.replace(/[^a-z0-9\s']/g, ' ').split(/\s+/).filter(function (t) { return t && t.length > 2 && !REPLY_FAMILY_STOP[t]; });
+      toks.sort();
+      var sig = toks.slice(0, 6).join('+');
+      var len = String(text == null ? '' : text).length;
+      return (len < 40 ? 's' : (len < 140 ? 'm' : 'l')) + ':' + (sig || 'plain');
+    }
+    function familyRepeatNote(families) {
+      families = (families || []).filter(Boolean);
+      if (families.length < 3) return null;
+      var counts = {};
+      families.forEach(function (f) { counts[f] = (counts[f] || 0) + 1; });
+      var best = null, bestN = 0;
+      Object.keys(counts).forEach(function (f) { if (counts[f] > bestN) { bestN = counts[f]; best = f; } });
+      if (!best || bestN < 3 || bestN < Math.ceil(families.length / 2)) return null;
+      return 'You have leaned on the same reply shape ' + bestN + ' times in your last ' + families.length + ' replies — vary the shape materially (a different opener, a different structure) unless continuity genuinely requires repeating it.';
+    }
+
     // ═══ CAMPAIGN item 1 — makeConverse: the SOCIAL GANGLION ported from rook-mesh/src/converse.js ═══════════════
     // (which was itself DISTILLED from chloe-bot, so this is the cleaner version ported BACK). PURE: inject `now`
     // and a `roll`. Four mechanisms: (1) bot-loop damper — speakChance halves per consecutive bot turn to a hard
@@ -724,12 +771,18 @@
       var antiRepeatWindow = opts.antiRepeatWindow != null ? opts.antiRepeatWindow : 6;
       var ambientChance = opts.ambientChance != null ? opts.ambientChance : 0.35;
       var botLoopDeterministic = !!opts.botLoopDeterministic;
+      // AV-R3: de-escalation evidence outweighs old engagement 4:1. Quiet stretches
+      // and unanswered own replies suppress volunteering hard; a human answering
+      // resets it. Never boosts, never touches addressed replies.
+      var disengageQuietMs = opts.disengageQuietMs != null ? opts.disengageQuietMs : 1800000;
+      var disengageCoolMs = opts.disengageCoolMs != null ? opts.disengageCoolMs : 600000;
       var turnGate = opts.turnGate || null;
       var names = [selfName].concat(aliases).filter(Boolean).map(function (s) { return String(s).toLowerCase(); });
       var log2 = [];                    // {id, name, text, ts, self, bot}  (log2: avoid shadowing the outer log())
       var consecutiveBotTurns = 0;      // converse's OWN counter (parallel to the engine's; resets on any human)
       var lastSelfSpokeAt = -Infinity;
       var ownRecent = [];
+      var ownFam = [];                  // AV-R2: family keys parallel to ownRecent
       function observe(e) {
         e = e || {};
         var text = String(e.text == null ? '' : e.text);
@@ -738,7 +791,7 @@
         while (log2.length > recentMax) log2.shift();
         if (self || bot) consecutiveBotTurns++; else consecutiveBotTurns = 0;   // any HUMAN line breaks the loop
         if (turnGate) { try { turnGate.note({ ts: e.ts || 0, bot: !!(self || bot) }); } catch (x) { log('[chloe.turn] turnGate.note failed (' + ((x && x.message) || x) + ')'); } }
-        if (self) { lastSelfSpokeAt = e.ts || 0; ownRecent.push(text.toLowerCase().slice(0, 60)); while (ownRecent.length > antiRepeatWindow) ownRecent.shift(); }
+        if (self) { lastSelfSpokeAt = e.ts || 0; ownRecent.push(text.toLowerCase().slice(0, 60)); ownFam.push(replyFamily(text)); while (ownRecent.length > antiRepeatWindow) ownRecent.shift(); while (ownFam.length > antiRepeatWindow) ownFam.shift(); }
       }
       function forMe(text) {
         var t = String(text || '');
@@ -759,6 +812,25 @@
         var ids = []; tail.forEach(function (e) { if (ids.indexOf(e.id) < 0) ids.push(e.id); });
         return ids.length === 2 && ids.indexOf(selfId) < 0;
       }
+      function disengageStats() {
+        var lastHuman = -Infinity, unanswered = 0;
+        for (var i = log2.length - 1; i >= 0; i--) {
+          var e = log2[i];
+          if (!e.self && !e.bot) { lastHuman = e.ts || 0; break; }
+          if (e.self) unanswered++;
+        }
+        return { lastHumanAt: lastHuman, unansweredSelf: unanswered };
+      }
+      function disengageDamp(now) {
+        if (lastSelfSpokeAt === -Infinity) return 1;   // never spoke: no evidence either way
+        var st = disengageStats();
+        var lastAct = st.lastHumanAt === -Infinity ? lastSelfSpokeAt : Math.max(lastSelfSpokeAt, st.lastHumanAt);
+        var quiet = (now || 0) - lastAct;
+        var quietFactor = quiet > disengageQuietMs ? 0.15 : (quiet > disengageCoolMs ? 0.5 : 1);
+        var u = Math.min(st.unansweredSelf, 4);
+        var streakFactor = 1 / (1 + 4 * u);
+        return Math.max(Math.min(quietFactor, streakFactor), 0.03);
+      }
       function prefilter(entry, now) {
         now = now || 0;
         if (!entry) return { skip: true, why: 'nothing' };
@@ -769,6 +841,10 @@
         var selfGap = turnGate ? (function () { try { return turnGate.gapMs(now); } catch (x) { log('[chloe.turn] turnGate.gapMs failed, using cooldown fallback (' + ((x && x.message) || x) + ')'); return cooldownMs; } })() : cooldownMs;
         if (now - lastSelfSpokeAt < selfGap) return { skip: true, why: 'cooldown' };
         if (ownRecent.indexOf(t.toLowerCase().slice(0, 60)) >= 0) return { skip: true, why: 'anti-repeat' };
+        // AV-R2: paraphrase echo — the incoming line wears a family it already wore twice
+        var inFam = replyFamily(t), inFamN = 0;
+        ownFam.forEach(function (f) { if (f === inFam) inFamN++; });
+        if (inFamN >= 2 && ownFam.length >= 2) return { skip: true, why: 'anti-repeat family' };
         if (isTwoPersonExchangeBetweenOthers()) return { skip: true, why: 'two others private exchange' };
         return { skip: false };
       }
@@ -788,6 +864,7 @@
         var worth = human || CONVERSE_WORTH.test(newest.text);
         var chance = speakChance();
         if (!worth) chance *= ambientChance;
+        chance *= disengageDamp(now);   // AV-R3: quiet/unanswered streaks suppress volunteering (addressed already returned above)
         if (roll > chance) return { shouldSpeak: false, why: 'damped (chance ' + chance.toFixed(2) + (worth ? '' : ' ambient') + ')' };
         var waitMs = human ? 400 + Math.floor(roll * 600) : 700 + Math.floor(roll * (1200 + consecutiveBotTurns * 400));
         return { shouldSpeak: true, addressee: 'all', kind: human ? 'answer-human' : 'volunteer', why: human ? 'a person spoke to the room' : 'worth chiming in', waitMs: waitMs };
@@ -795,6 +872,7 @@
       function noteSelfSpoke(now, text) { observe({ id: selfId, name: selfName, text: text || '', ts: now || 0, self: true, bot: true }); }
       return {
         observe: observe, forMe: forMe, prefilter: prefilter, speakChance: speakChance, decide: decide,
+        disengage: disengageDamp, disengageStats: disengageStats,
         noteSelfSpoke: noteSelfSpoke, isTwoPersonExchangeBetweenOthers: isTwoPersonExchangeBetweenOthers,
         botTurns: function () { return consecutiveBotTurns; },
         recent: function (n) { return log2.slice(-(n || 8)); },
@@ -929,9 +1007,9 @@
       if (rawText.length > (cfg.reminderTextMax || 280)) return Promise.resolve({ ok: false, reason: 'keep it to ' + (cfg.reminderTextMax || 280) + ' characters or fewer (it is ' + rawText.length + ')' });
       var text = rawText.slice(0, cfg.reminderTextMax || 280);
       return getReminders().then(function (list) {
-        if (list.length >= cfg.reminderMaxTotal) return { ok: false, reason: "i'm holding too many reminders right now \u2014 try again later" };
+        if (list.length >= cfg.reminderMaxTotal) return { ok: false, reason: "i'm holding too many reminders right now \u2014 try again later (or clear old ones: `reminders clear`)" };
         var mine = list.filter(function (r) { return r.authorId === opts.authorId; });
-        if (mine.length >= cfg.reminderMaxPerUser) return { ok: false, reason: "you've already got " + mine.length + ' reminders pending with me \u2014 that\u2019s my limit per person' };
+        if (mine.length >= cfg.reminderMaxPerUser) return { ok: false, reason: "you've already got " + mine.length + ' reminders pending with me \u2014 that\u2019s my limit per person \u2014 clear some first (`reminders clear`), then try again' };
         var fireAt = clock.now() + minutes * 60000;
         var rem = { id: 'r' + clock.now() + '_' + Math.floor(Math.random() * 1e6), authorId: opts.authorId, authorName: opts.authorName || '', text: text, fireAt: fireAt, dm: !!opts.dm, setAt: clock.now() };
         list.push(rem);
@@ -1000,7 +1078,7 @@
       var clean = parsed.text.slice(0, (cfg.todoTextMax || 140));
       return getTodos().then(function (list) {
         var mine = list.filter(function (t) { return t.authorId === authorId; });
-        if (mine.length >= (cfg.todoMaxPerUser || 20)) return { ok: false, reason: 'you have ' + mine.length + ' todos with me already — that is my limit per person' };
+        if (mine.length >= (cfg.todoMaxPerUser || 20)) return { ok: false, reason: 'you have ' + mine.length + ' todos with me already — that is my limit per person — finish or clear some first (`todo_done <n>`, `todo_clear`), then try again' };
         var it = { id: 't' + clock.now() + '_' + Math.floor(Math.random() * 1e6), authorId: authorId, authorName: authorName || '', text: clean, at: clock.now(), status: (mine.length === 0 && !parsed.blocked) ? 'in_progress' : 'pending', blocked: parsed.blocked, after: [], waitNote: parsed.waitNote };
         list.push(it);
         return Promise.resolve(store.set(TODO_KEY, list)).then(function () { return { ok: true, value: it }; });
@@ -1101,11 +1179,103 @@
       if (ql && ql.length >= 3 && h.indexOf(ql) >= 0) s += 1;
       return s;
     }
+    // R13: fuzzy trigger rank for skill auto-fire (pure, headless-testable).
+    // Hay = name + triggers ONLY (never body — a body-only word must not inject).
+    // Best score > 0 wins; ties break to newer `at` (skill-search precedent).
+    function rankSkillTriggers(skills, queryText) {
+      var tokens = findTokens(queryText || ''), ql = String(queryText || '').toLowerCase();
+      var best = null, bestScore = 0;
+      (skills || []).forEach(function (sk) {
+        if (!sk) return;
+        var sc = findScore(String(sk.name || '') + ' ' + ((sk.triggers || []).join(' ')), tokens, ql);
+        if (sc > bestScore || (sc === bestScore && sc > 0 && best && (Number(sk.at) || 0) > (Number(best.at) || 0))) { bestScore = sc; best = sk; }
+      });
+      return best;
+    }
     // Skill scope line (opencode permission posture, docs-only convention, no new
     // machinery): a custom skill text may open with `scope: read-only` or
     // `scope: task`. It changes no permissions — custom knowledge stays knowledge —
     // it is a promise the model is asked to honor, surfaced in show/info/audit and
     // stripped from the injected context so metadata never reads as knowledge.
+    // P17: skill frontmatter spec (pure, headless-testable). A doc opening with
+    // a `---` fence may carry the record metadata; the rest is the knowledge
+    // body. The stored shape is unchanged (scope rides the scope-line
+    // convention), so show/raw/search/audit/recall need no migration.
+    // AV-R4: alias-table normalizer (rotated from survey L9 Ripper
+    // normalize.ts: first-match-wins alias tables, leftovers preserved into
+    // extra so nothing is lost). table: { canonical: [alias, ...] } — match is
+    // case-insensitive; the FIRST alias in each list present on obj wins
+    // (canonical names lead their own lists so an explicit canonical key beats
+    // its alias when both are present). Every input key is consumed at most
+    // once; unmatched keys keep their ORIGINAL key under extra, never dropped.
+    function normalizeRecordFields(obj, table) {
+      var out = { extra: {} };
+      var src = (obj && typeof obj === 'object' && !Array.isArray(obj)) ? obj : {};
+      var lower = {};
+      Object.keys(src).forEach(function (k) { lower[String(k).toLowerCase()] = { key: k, value: src[k] }; });
+      var consumed = {};
+      Object.keys(table || {}).forEach(function (canon) {
+        var aliases = table[canon] || [];
+        for (var i = 0; i < aliases.length; i++) {
+          var lk = String(aliases[i]).toLowerCase();
+          if (lower[lk] && !consumed[lk]) {
+            if (out[canon] === undefined) out[canon] = lower[lk].value;
+            consumed[lk] = true;
+          }
+        }
+      });
+      Object.keys(lower).forEach(function (lk) {
+        if (!consumed[lk]) out.extra[lower[lk].key] = lower[lk].value;
+      });
+      return out;
+    }
+    // AV-R4: skill frontmatter aliases (title→name, trigger words, mode→scope).
+    var SKILL_FIELD_ALIASES = {
+      name: ['name', 'title'],
+      triggers: ['triggers', 'keywords', 'aliases', 'terms'],
+      scope: ['scope', 'mode']
+    };
+    function parseSkillFrontmatter(doc) {
+      var lines = String(doc == null ? '' : doc).split('\n');
+      function refuse(kind, d) { d = d || {}; d.kind = kind; return userError('bad-skill-doc', d); }
+      if (!lines.length || lines[0].trim() !== '---') return refuse('no-fence');
+      var close = -1;
+      for (var i = 1; i < lines.length; i++) if (lines[i].trim() === '---') { close = i; break; }
+      if (close < 0) return refuse('no-close');
+      var raw = {}, triggerParts = [];
+      for (var j = 1; j < close; j++) {
+        var ln = lines[j];
+        if (!ln.trim()) continue;
+        var m = ln.match(/^\s*([A-Za-z]+)\s*:\s*(.*)$/);
+        if (!m) return refuse('bad-line', { line: j + 1 });
+        var v = m[2].trim(), lk = m[1].toLowerCase();
+        if (lk === 'triggers' || lk === 'keywords' || lk === 'aliases' || lk === 'terms') triggerParts.push(v);
+        raw[m[1]] = v;
+      }
+      // Map aliases before any kind check (R17 taxonomy kinds preserved).
+      var norm = normalizeRecordFields(raw, SKILL_FIELD_ALIASES);
+      var extras = Object.keys(norm.extra || {});
+      if (extras.length) return refuse('unknown-key', { key: extras[0] });
+      var name = norm.name == null ? '' : String(norm.name);
+      var scope = norm.scope == null ? '' : String(norm.scope).toLowerCase();
+      var triggers = [];
+      triggerParts.join(',').split(',').forEach(function (t) { t = t.trim(); if (t) triggers.push(t); });
+      if (!name) return refuse('no-name');
+      if (name.length > 40) return refuse('name-long', { len: name.length });
+      if (!triggers.length) return refuse('no-triggers');
+      if (triggers.length > 10) return refuse('many-triggers', { count: triggers.length });
+      for (var q = 0; q < triggers.length; q++) {
+        var tq = triggers[q];
+        if (tq.length > 40) return refuse('trigger-long', { trig: tq.slice(0, 40) });
+        if (!/[a-z0-9]/i.test(tq)) return refuse('trigger-empty', { trig: tq.slice(0, 40) });
+      }
+      if (scope && scope !== 'read-only' && scope !== 'readonly' && scope !== 'task') return refuse('bad-scope', { scope: scope.slice(0, 40) });
+      if (scope === 'readonly') scope = 'read-only';
+      var body = lines.slice(close + 1).join('\n').trim();
+      if (!body) return refuse('no-body');
+      if (body.length > 800) return refuse('body-long', { len: body.length });
+      return { ok: true, name: name, triggers: triggers, scope: scope, body: body };
+    }
     function skillScope(raw) {
       var t = String((raw && typeof raw === 'object' ? raw.text : raw) || '');
       var m = t.match(/^\s*scope\s*:\s*(read-only|readonly|task)\b/i);
@@ -1161,12 +1331,16 @@
       var tx = rawTx.slice(0, 800);
       var tr = rawTr.slice(0, 10);
       return getSkills().then(function (list) {
-        var at = -1;
-        list.forEach(function (s, k) { if (String(s.name || '').toLowerCase() === nm.toLowerCase()) at = k; });
-        if (list.length >= 20 && at < 0) return { ok: false, reason: 'twenty skills is my limit' };
+        var clash = null;
+        list.forEach(function (s) { if (!clash && String(s.name || '').toLowerCase() === nm.toLowerCase()) clash = s; });
+        // R14: a name clash no longer silently overwrites (data loss) — refuse
+        // with the r/c/a choices as text: replace (drop + re-add), cancel
+        // (do nothing), or add under a different name.
+        if (clash) return { ok: false, reason: '"' + nm + '" is already a skill (triggers: ' + ((clash.triggers || []).slice(0, 5).join(', ') || 'none') + ') — to replace it: skill drop ' + nm + ', then add again; or add under a different name' };
+        if (list.length >= 20) return { ok: false, reason: 'twenty skills is my limit' };
         var rec = normalizeSkill({ id: nm, name: nm, triggers: tr, text: tx, by: by || '', at: clock.now(), kind: 'knowledge', section: 'Server knowledge', builtin: false });
-        if (at >= 0) list[at] = rec; else list.push(rec);
-        return Promise.resolve(store.set(SKILL_KEY, list)).then(function () { return { ok: true, value: rec, updated: at >= 0 }; });
+        list.push(rec);
+        return Promise.resolve(store.set(SKILL_KEY, list)).then(function () { return { ok: true, value: rec }; });
       });
     }
     function dropSkill(name) {
@@ -1175,6 +1349,129 @@
         var kept = list.filter(function (s) { return String(s.name || '').toLowerCase() !== nm; });
         var n = list.length - kept.length;
         return Promise.resolve(store.set(SKILL_KEY, kept)).then(function () { return n; });
+      });
+    }
+    // ---- R4: automod rule add/drop (chat-verb reachable; headless-testable) ----
+    // Live cfg is mutated like undoToTier does; the verb attaches touched-flags
+    // so the queen persists via the existing onPoll A8 path. No undo entries
+    // (panel edits have none either; re-add restores).
+    function addAutoModRule(type, pattern, action, reason, byModId) {
+      var t = String(type || '').toLowerCase().trim();
+      if (!autoModParamType(t) && t !== 'text' && t !== 'regex' && t !== 'confusables' && t !== 'link' && t !== 'domain' && t !== 'sensitive') return Promise.resolve({ ok: false, reason: 'unknown rule type "' + String(type || '').slice(0, 20) + '" — text, regex, confusables, link, domain, sensitive, length, caps, mentions, emotes or repeat' });
+      if (t === 'regex') { try { new RegExp(String(pattern || ''), 'i'); } catch (e) { return Promise.resolve({ ok: false, reason: 'that regex does not compile (' + ((e && e.message) || e) + ')' }); } }
+      if (t === 'regex' && regexUnsafeNested(pattern)) return Promise.resolve({ ok: false, reason: 'that regex has a nested quantifier (like (a+)+) — it can backtrack catastrophically; rewrite it flat, e.g. a+' });
+      if (t === 'domain') { var dp0 = parseDomainPattern(pattern); if (!dp0 || !dp0.ok) return Promise.resolve({ ok: false, reason: (dp0 && dp0.reason) || 'that is not a domain pattern — use example.com or example.com/path' }); }
+      if (t === 'sensitive') { var sw0 = parseSensitiveWords(pattern); if (!sw0 || !sw0.ok) return Promise.resolve({ ok: false, reason: 'a sensitive rule needs at least one word (space or comma separated) — leetspeak like $p4m is normalized automatically' }); }
+      if (autoModParamType(t)) { var pp0 = parseAutoModParams(t, pattern); if (!pp0 || !pp0.ok) return Promise.resolve({ ok: false, reason: (pp0 && pp0.reason) || 'bad params for ' + t }); }
+      var rule = cleanAutoModRule({ pattern: pattern, type: t, action: action, reason: reason });
+      if (!rule || !String(rule.pattern || '').trim()) return Promise.resolve({ ok: false, reason: 'a rule needs a pattern — usage: ' + (cfg.commandPrefix || '!chloe') + ' automod add <type> | <pattern> | [action] | [reason]' });
+      var cur = Array.isArray(cfg.autoModRules) ? cfg.autoModRules.slice() : [];
+      if (cur.length >= 200) return Promise.resolve({ ok: false, reason: 'two hundred rules is my limit — drop one first (automod del <n>)' });
+      cur.push(rule);
+      cfg.autoModRules = cur;
+      resetDomainCache();   // R2: cached token verdicts may reference the old set
+      return appendModLog({ at: clock.now(), byModId: byModId || 'panel', action: 'automod-add', reason: rule.type + ':' + rule.pattern }).then(function () {
+        return { ok: true, rule: rule, index: cur.length, count: cur.length };
+      });
+    }
+    function dropAutoModRule(n, byModId) {
+      var idx = Math.floor(Number(n));
+      var cur = Array.isArray(cfg.autoModRules) ? cfg.autoModRules.slice() : [];
+      if (!isFinite(idx) || idx < 1 || idx > cur.length) return Promise.resolve({ ok: false, reason: cur.length ? ('no rule #' + String(n).slice(0, 10) + ' — ' + cur.length + ' rule(s), see automod list') : 'no automod rules to drop' });
+      var removed = cur.splice(idx - 1, 1)[0];
+      cfg.autoModRules = cur;
+      resetDomainCache();   // R2: cached token verdicts may reference the old set
+      return appendModLog({ at: clock.now(), byModId: byModId || 'panel', action: 'automod-del', reason: removed.type + ':' + removed.pattern }).then(function () {
+        return { ok: true, removed: removed, count: cur.length };
+      });
+    }
+    // ---- R2: link allow-list add/drop (chat-verb reachable; headless-testable) ----
+    // Entries are canonical "domain[/path]" strings (same matcher as domain rules).
+    // An allow-listed URL token is exempt from domain rules (per-URL, not per-message).
+    function addLinkAllow(pattern, byModId) {
+      var dp = parseDomainPattern(pattern);
+      if (!dp || !dp.ok) return Promise.resolve({ ok: false, reason: (dp && dp.reason) || 'that is not a domain pattern — use example.com or example.com/path' });
+      var canon = (dp.domain + (dp.path ? dp.path : '')).slice(0, 500);
+      var cur = Array.isArray(cfg.linkAllow) ? cfg.linkAllow.slice() : [];
+      if (cur.some(function (e) { return String(e).toLowerCase() === canon.toLowerCase(); })) return Promise.resolve({ ok: false, reason: '"' + canon.slice(0, 80) + '" is already on the link allow-list' });
+      if (cur.length >= 200) return Promise.resolve({ ok: false, reason: 'two hundred allowed links is my limit — unallow one first (automod unallow <domain>)' });
+      cur.push(canon);
+      cfg.linkAllow = cur;
+      resetDomainCache();   // R2: cached exempt flags may reference the old list
+      return appendModLog({ at: clock.now(), byModId: byModId || 'panel', action: 'linkallow-add', reason: canon }).then(function () {
+        return { ok: true, entry: canon, count: cur.length };
+      });
+    }
+    function dropLinkAllow(pattern, byModId) {      var dp = parseDomainPattern(pattern);
+      if (!dp || !dp.ok) return Promise.resolve({ ok: false, reason: (dp && dp.reason) || 'that is not a domain pattern — use example.com or example.com/path' });
+      var canon = (dp.domain + (dp.path ? dp.path : '')).slice(0, 500);
+      var cur = Array.isArray(cfg.linkAllow) ? cfg.linkAllow.slice() : [];
+      var idx = -1;
+      for (var i = 0; i < cur.length; i++) { if (String(cur[i]).toLowerCase() === canon.toLowerCase()) { idx = i; break; } }
+      if (idx < 0) return Promise.resolve({ ok: false, reason: 'no "' + canon.slice(0, 80) + '" on the link allow-list — see automod allowlist' });
+      var removed = cur.splice(idx, 1)[0];
+      cfg.linkAllow = cur;
+      resetDomainCache();   // R2: cached exempt flags may reference the old list
+      return appendModLog({ at: clock.now(), byModId: byModId || 'panel', action: 'linkallow-del', reason: String(removed) }).then(function () {
+        return { ok: true, removed: removed, count: cur.length };
+      });
+    }
+    // ---- R6: invite-block toggle (shinpuru inviteblock rotated) ----
+    // Toggle OVER the R2 domain matcher (virtual rule, never materialized), so a
+    // chat `automod del` can never desync toggle state from reality. Bypass list
+    // holds Discord user ids (shinpuru's `send` permission equivalent).
+    var INVITE_ENTRIES = ['discord.gg', 'discord.com/invite', 'discordapp.com/invite'];
+    function inviteBlockState() {
+      var v = cfg.inviteBlock, on = false, bypass = [];
+      if (v && typeof v === 'object') {
+        on = !!v.on;
+        if (Array.isArray(v.bypass)) bypass = v.bypass.filter(function (x) { return /^\d{8,32}$/.test(String(x)); }).slice(0, 200);
+      }
+      return { on: on, bypass: bypass };
+    }
+    function inviteBlockOn() { return inviteBlockState().on; }
+    function inviteBypassed(id) { return inviteBlockState().bypass.indexOf(String(id || '')) >= 0; }
+    function inviteBlockHit(content) {
+      var toks = extractUrls(String(content || ''));
+      for (var i = 0; i < toks.length; i++) {
+        var sp = splitUrlToken(toks[i]);
+        if (!sp.host) continue;
+        for (var j = 0; j < INVITE_ENTRIES.length; j++) {
+          if (domainHostPathMatches(sp.host, sp.path, INVITE_ENTRIES[j])) return true;
+        }
+      }
+      return false;
+    }
+    function setInviteBlock(on, byModId) {
+      var st = inviteBlockState();
+      st.on = !!on;
+      cfg.inviteBlock = st;
+      return appendModLog({ at: clock.now(), byModId: byModId || 'panel', action: st.on ? 'inviteblock-on' : 'inviteblock-off', reason: '' }).then(function () {
+        return { ok: true, on: st.on };
+      });
+    }
+    function addInviteBypass(id, byModId) {
+      var uid = String(id || '').trim();
+      if (!/^\d{8,32}$/.test(uid)) return Promise.resolve({ ok: false, reason: 'that is not a user id — mention the user (@u) so I get their Discord id' });
+      var st = inviteBlockState();
+      if (st.bypass.indexOf(uid) >= 0) return Promise.resolve({ ok: false, reason: 'they already bypass invite blocking' });
+      if (st.bypass.length >= 200) return Promise.resolve({ ok: false, reason: 'two hundred bypasses is my limit — unbypass someone first' });
+      st.bypass.push(uid);
+      cfg.inviteBlock = st;
+      return appendModLog({ at: clock.now(), byModId: byModId || 'panel', action: 'inviteblock-bypass-add', reason: uid }).then(function () {
+        return { ok: true, id: uid, count: st.bypass.length };
+      });
+    }
+    function dropInviteBypass(id, byModId) {
+      var uid = String(id || '').trim();
+      if (!/^\d{8,32}$/.test(uid)) return Promise.resolve({ ok: false, reason: 'that is not a user id — mention the user (@u) so I get their Discord id' });
+      var st = inviteBlockState();
+      var idx = st.bypass.indexOf(uid);
+      if (idx < 0) return Promise.resolve({ ok: false, reason: 'they do not bypass invite blocking' });
+      st.bypass.splice(idx, 1);
+      cfg.inviteBlock = st;
+      return appendModLog({ at: clock.now(), byModId: byModId || 'panel', action: 'inviteblock-bypass-del', reason: uid }).then(function () {
+        return { ok: true, id: uid, count: st.bypass.length };
       });
     }
     // ---- skills v2: builtin task/review catalog (weld-mined shape, original content) ----
@@ -1233,7 +1530,19 @@
         s.triggers.forEach(function (t) {
           if (String(t).replace(/[^a-z0-9]/ig, '').length < 3) rep('note', '"' + s.name + '": trigger "' + t + '" is very short — may fire on noise');
           if (!/[a-z0-9]/i.test(String(t))) rep('warn', '"' + s.name + '": trigger "' + t + '" has no letters or digits — it matches nothing');
+          if (String(t).length > 40) rep('warn', '"' + s.name + '": trigger is longer than 40 characters — trim it to fire reliably');
         });
+        var seenT = {};   // P17: duplicate triggers inside one skill
+        s.triggers.forEach(function (t) {
+          var tk = String(t).toLowerCase();
+          if (seenT[tk]) rep('note', '"' + s.name + '": duplicate trigger "' + String(t).slice(0, 40) + '" — one copy is enough');
+          else seenT[tk] = true;
+        });
+        if (/^\s*---/.test(String(s.text || ''))) {   // P17: pasted frontmatter doc that never parsed
+          var pfm = null;
+          try { pfm = parseSkillFrontmatter(s.text); } catch (e) { pfm = { ok: false, reason: 'it threw (' + ((e && e.message) || e) + ')' }; }
+          if (!pfm.ok) rep('note', '"' + (s.name || '?') + '" looks like a frontmatter doc but ' + pfm.reason);
+        }
         if (String(s.text).length > 800) rep('note', '"' + s.name + '" text is over the 800-char cap (legacy record — edit to trim it)');
         if (/^\s*scope\s*:/i.test(String(s.text || '')) && !skillScope(s.text)) rep('note', '"' + s.name + '" has unknown scope "' + String(s.text).split('\n')[0].slice(0, 40) + '" — use scope: read-only or scope: task (first line, or drop it)');
       });
@@ -1318,7 +1627,7 @@
           return executeJob('almanac', { kind: kind, query: q }, who);
         } },
       { id: 'todo-pack', name: 'Todo pack', section: 'Channel work', kind: 'task',
-        desc: 'Work a personal todo list: add, list, check off, clear. Add ~after N or ~waiting to hold a step.',
+        desc: 'Work a personal todo list: add, list, check off, clear. Add ~after N or ~waiting to hold a step. Multi-step work runs on a firm ~25-tool-call budget: stop, report, mark unconfirmed.',
         usage: 'skills run todo-pack <add <text> | list | done <n> | clear> (add accepts trailing ~after 1,2 or ~waiting <reason>)', run: function (input, who) {
           var raw = String(input || '').trim();
           var m = raw.match(/^(add|list|done|clear)\b\s*([\s\S]*)$/i);
@@ -1330,7 +1639,7 @@
           return executeJob('todo_clear', {}, who);
         } },
       { id: 'remind', name: 'Remind', section: 'Channel work', kind: 'task',
-        desc: 'Set a reminder that fires back into the channel (or DM). List or clear your pending ones.',
+        desc: 'Set a reminder that fires back into the channel (or DM). List or clear your pending ones. Honest partials: name failed pieces, never fill gaps.',
         usage: 'skills run remind <minutes> <text> | list | clear', run: function (input, who) {          var raw = String(input || '').trim();
           if (/^list\b/i.test(raw)) {
             return listReminders(who && who.authorId).then(function (mine) {
@@ -1614,8 +1923,115 @@
       });
     }
 
+    // ---- R8: corrupted-store fail-safe (titanbot warningService rotated) ----
+    // We sanitize on IMPORT but never on live READ — a hand-edited GM value (or
+    // a half-written one from a killed poll) used to flow straight into the
+    // readers. Every per-channel reader below now validates: root-shape wrong →
+    // blob quarantined + loud log + clean default (never throw, never half-apply);
+    // entry-level rot → bad entries dropped + count logged (good data kept).
+    // Quarantine blobs live at 'quarantine:<key>' (transient diagnostics: never
+    // exported/imported, wiped with the channel on reset/factory).
+    function quarantineStore(key, bad, why) {
+      var snap = null;
+      try { snap = JSON.parse(JSON.stringify(bad)); } catch (e) { try { snap = String(bad).slice(0, 500); } catch (e2) { snap = '?'; } }
+      var shape = Array.isArray(bad) ? ('array[' + bad.length + ']') : ((bad && typeof bad === 'object') ? ('object[' + Object.keys(bad).length + ']') : typeof bad);
+      var blob = { at: clock.now(), why: String(why || '').slice(0, 160), shape: shape, value: snap };
+      return Promise.resolve(store.set('quarantine:' + key, blob)).then(function () {
+        log('[chloe.store] QUARANTINED corrupt "' + key + '" (' + why + ', was ' + shape + ') — reset to default; blob kept at quarantine:' + key);
+        return appendModLog({ at: clock.now(), action: 'store-quarantine', reason: key + ': ' + String(why || '').slice(0, 120) });
+      }, function () { log('[chloe.store] quarantine write failed for "' + key + '" (' + why + ') — continuing with default'); })
+      .then(function () {}, function () {});
+    }
+    // Pure validators: null = root-shape wrong (quarantine+reset); else
+    // {clean, dropped} with bad entries removed and safe repairs applied.
+    function cleanAfkMap(a) {
+      if (!a || typeof a !== 'object' || Array.isArray(a)) return null;
+      var map = {}, dropped = 0;
+      Object.keys(a).forEach(function (u) {
+        var e = a[u];
+        if (e && typeof e === 'object' && !Array.isArray(e)) map[u] = e;
+        else dropped++;
+      });
+      return { map: map, dropped: dropped };
+    }
+    function cleanHighlights(v) {
+      if (!Array.isArray(v)) return null;
+      var list = [], dropped = 0;
+      v.forEach(function (it) {
+        if (it && typeof it === 'object' && typeof it.text === 'string') list.push(it);
+        else dropped++;
+      });
+      return { list: list, dropped: dropped };
+    }
+    function cleanQuotes(v) {
+      if (!v || typeof v !== 'object' || !Array.isArray(v.items) || typeof v.next !== 'number' || !isFinite(v.next)) return null;
+      var items = [], dropped = 0;
+      v.items.forEach(function (it) {
+        if (it && typeof it === 'object' && typeof it.id === 'number' && typeof it.text === 'string') {
+          if (typeof it.uses !== 'number' || !isFinite(it.uses) || it.uses < 0) it.uses = 0;   // R14: legacy records predate the serve count
+          items.push(it);
+        }
+        else dropped++;
+      });
+      var maxId = 0;
+      items.forEach(function (it) { if (it.id > maxId) maxId = it.id; });
+      var next = v.next;
+      if (!(next > maxId)) next = maxId + 1;   // stale next would collide on add — repair forward
+      return { rec: { next: next, items: items }, dropped: dropped };
+    }
+    function cleanKarmaBank(v) {
+      if (!v || typeof v !== 'object' || !v.scores || typeof v.scores !== 'object' || !v.seen || typeof v.seen !== 'object') return null;
+      var scores = {}, seen = {}, dropped = 0;
+      Object.keys(v.scores).forEach(function (u) {
+        var s = v.scores[u];
+        if (typeof s === 'number' && isFinite(s)) scores[u] = s;
+        else dropped++;
+      });
+      Object.keys(v.seen).forEach(function (m) {
+        var e = v.seen[m];
+        if (e && typeof e === 'object' && e.counts && typeof e.counts === 'object') seen[m] = e;
+        else dropped++;
+      });
+      return { bank: { scores: scores, seen: seen }, dropped: dropped };
+    }
+    function cleanStarboard(v) {
+      if (!v || typeof v !== 'object' || !v.entries || typeof v.entries !== 'object') return null;
+      var entries = {}, dropped = 0;
+      Object.keys(v.entries).forEach(function (m) {
+        var e = v.entries[m];
+        if (e && typeof e === 'object' && typeof e.boardId === 'string' && typeof e.score === 'number' && typeof e.deleted === 'boolean') entries[m] = e;
+        else dropped++;
+      });
+      return { sb: { entries: entries }, dropped: dropped };
+    }
+    function cleanReports(v) {
+      if (!v || typeof v !== 'object' || !Array.isArray(v.items) || typeof v.next !== 'number' || !isFinite(v.next)) return null;
+      var items = [], dropped = 0, maxId = 0;
+      v.items.forEach(function (it) {
+        if (it && typeof it === 'object' && typeof it.id === 'number') {
+          // P8: soft-delete status — absent/unknown repairs to 'active' (fail-open:
+          // legacy items predate the field and must keep listing, never drop).
+          if (it.status !== 'active' && it.status !== 'deleted') it.status = 'active';
+          if (it.id > maxId) maxId = it.id;
+          items.push(it);
+        }
+        else dropped++;
+      });
+      var next = v.next;
+      if (maxId >= next) next = maxId + 1;   // quotes precedent: stale next repaired forward
+      var pending = (v.pending && typeof v.pending === 'object' && typeof v.pending.id !== 'undefined' && typeof v.pending.by !== 'undefined' && typeof v.pending.at === 'number') ? v.pending : null;
+      if (v.pending != null && pending === null) dropped++;
+      return { rec: { next: next, items: items, pending: pending }, dropped: dropped };
+    }
     // ---- AFK / away state (front-end only, no AI call) --------------------------------------
-    function getAfkMap() { return Promise.resolve(store.get(AFK_KEY)).then(function (a) { return (a && typeof a === 'object') ? a : {}; }); }
+    function getAfkMap() {
+      return Promise.resolve(store.get(AFK_KEY)).then(function (a) {
+        if (a == null) return {};
+        var c = cleanAfkMap(a);
+        if (c) { if (c.dropped) log('[chloe.store] afk map: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies')); return c.map; }
+        return quarantineStore(AFK_KEY, a, 'bad root shape').then(function () { return {}; });
+      }, function (e) { log('[chloe.store] afk read failed, using empty (' + ((e && e.message) || e) + ')'); return {}; });
+    }
     function setAfk(userId, name, reason) {
       return getAfkMap().then(function (map) {
         map[userId] = { name: name || '', reason: String(reason || '').trim().slice(0, 200), since: clock.now() };
@@ -1650,7 +2066,14 @@
     }
 
     // ---- highlights (front-end only, no AI call) --------------------------------------------
-    function getHighlights() { return getStoredArray(HILITE_KEY); }
+    function getHighlights() {
+      return Promise.resolve(store.get(HILITE_KEY)).then(function (v) {
+        if (v == null) return [];
+        var c = cleanHighlights(v);
+        if (c) { if (c.dropped) log('[chloe.store] highlights: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies')); return c.list; }
+        return quarantineStore(HILITE_KEY, v, 'bad root shape').then(function () { return []; });
+      }, function (e) { log('[chloe.store] highlights read failed, using empty (' + ((e && e.message) || e) + ')'); return []; });
+    }
     // Save a notable message. `src` carries the captured message ({ text, authorName }) — usually the
     // replied-to message, or a manual quote. Returns { ok, value } or { ok:false, reason }.
     function addHighlight(src, savedBy, savedByName, note) {
@@ -1668,6 +2091,478 @@
     function listHighlights(n) { return getHighlights().then(function (list) { return n ? list.slice(-n) : list; }); }
     function clearHighlights() { return getHighlights().then(function (list) { var c = list.length; return Promise.resolve(store.set(HILITE_KEY, [])).then(function () { return c; }); }); }
 
+    // ---- quote bank (P1: PhantomBot quoteSystem rotated) --------------------------------
+    // Numbered per-channel bank {next, items:[{id,text,by,at}]}. Stable numeric ids, never
+    // reused after del (no renumber). QUOTES_MAX drops oldest; reset wipes (front-end
+    // content, highlights precedent); backup carries it verbatim.
+    var QUOTES_KEY = 'quotes:' + cfg.channelId;
+    var QUOTES_MAX = 100;
+    var QUOTE_TEXT_MAX = 300;
+    function getQuotes() {
+      return Promise.resolve(store.get(QUOTES_KEY)).then(function (v) {
+        if (v == null) return { next: 1, items: [] };
+        var c = cleanQuotes(v);
+        if (c) { if (c.dropped) log('[chloe.store] quotes: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies') + (c.rec.next !== v.next ? ', next repaired to ' + c.rec.next : '')); return c.rec; }
+        return quarantineStore(QUOTES_KEY, v, 'bad root shape').then(function () { return { next: 1, items: [] }; });
+      }, function (e) { log('[chloe.store] quotes read failed, using empty (' + ((e && e.message) || e) + ')'); return { next: 1, items: [] }; });
+    }
+    function setQuotes(rec) { return Promise.resolve(store.set(QUOTES_KEY, rec)).then(function () { return rec; }); }
+    function quoteAdd(text, by) {
+      var t = scrubDiscordTokens(String(text || '')).trim().slice(0, QUOTE_TEXT_MAX);
+      if (!t) return Promise.resolve({ ok: false, reason: 'nothing to save -- give me the quote text' });
+      var b = String(by || '').trim().slice(0, 80) || 'someone';
+      return getQuotes().then(function (q) {
+        var rec = { id: q.next, text: t, by: b, at: clock.now(), uses: 0 };   // R14: serve count (quoteGet/quoteRandom +1; quoteFind ranks by it)
+        q.items.push(rec);
+        q.next += 1;
+        if (q.items.length > QUOTES_MAX) q.items = q.items.slice(-QUOTES_MAX);
+        return setQuotes(q).then(function () {
+          log('[chloe.quote] saved #' + rec.id);
+          return { ok: true, value: rec };
+        });
+      });
+    }
+    // R14: quote popularity (pure, headless-testable). bumpQuoteUses finds the
+    // item by id, treats a missing/legacy uses as 0, +1s it, and returns it
+    // (null when absent). rankQuotes returns the best substring match over
+    // `text + by` by uses desc, id asc — null when nothing matches.
+    function bumpQuoteUses(items, id) {
+      if (!Array.isArray(items)) return null;
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (it && it.id === id) {
+          it.uses = (typeof it.uses === 'number' && isFinite(it.uses) && it.uses >= 0) ? (it.uses + 1) : 1;
+          return it;
+        }
+      }
+      return null;
+    }
+    function rankQuotes(items, query) {
+      var ql = String(query || '').trim().toLowerCase();
+      if (!ql || !Array.isArray(items)) return null;
+      var best = null;
+      items.forEach(function (it) {
+        if (!it || typeof it.text !== 'string') return;
+        if ((it.text + ' ' + (it.by || '')).toLowerCase().indexOf(ql) < 0) return;
+        if (!best || (Number(it.uses) || 0) > (Number(best.uses) || 0) || ((Number(it.uses) || 0) === (Number(best.uses) || 0) && it.id < best.id)) best = it;
+      });
+      return best;
+    }
+    function quoteGet(id) {
+      var nd = (typeof id === 'number') ? id : Number(id);
+      return getQuotes().then(function (q) {
+        if (!q.items.length) return { ok: false, reason: 'no quotes saved yet' };
+        var hit = bumpQuoteUses(q.items, nd);
+        if (!hit) return { ok: false, reason: 'no quote #' + nd + ' -- there are ' + q.items.length + ' saved' };
+        return setQuotes(q).then(function () { return { ok: true, value: hit }; },
+          function (e) { log('[chloe.store] quotes serve-count write failed, serving anyway (' + ((e && e.message) || e) + ')'); return { ok: true, value: hit }; });
+      });
+    }
+    function quoteFind(query) {
+      return getQuotes().then(function (q) { return rankQuotes(q.items, query); });
+    }
+    function quoteRandom() {
+      return getQuotes().then(function (q) {
+        if (!q.items.length) return null;
+        var hit = q.items[Math.floor(Math.random() * q.items.length)];
+        bumpQuoteUses(q.items, hit.id);
+        return setQuotes(q).then(function () { return hit; },
+          function (e) { log('[chloe.store] quotes serve-count write failed, serving anyway (' + ((e && e.message) || e) + ')'); return hit; });
+      });
+    }
+    function quoteDel(id) {
+      var nd = (typeof id === 'number') ? id : Number(id);
+      return getQuotes().then(function (q) {
+        var idx = -1;
+        for (var i = 0; i < q.items.length; i++) if (q.items[i].id === nd) { idx = i; break; }
+        if (idx < 0) return { ok: false, reason: q.items.length ? ('no quote #' + nd + ' -- there are ' + q.items.length + ' saved') : 'no quotes saved yet' };
+        var gone = q.items.splice(idx, 1)[0];
+        return setQuotes(q).then(function () {
+          log('[chloe.quote] deleted #' + nd);
+          return { ok: true, value: gone };
+        });
+      });
+    }
+    function formatQuote(r) { return '#' + r.id + ': "' + r.text + '" - ' + r.by; }
+    function splitQuoteAuthor(t) {
+      var seps = [' ' + String.fromCharCode(8212) + ' ', ' ' + String.fromCharCode(8211) + ' ', ' -- ', ' - '];
+      for (var x = 0; x < seps.length; x++) {
+        var li = t.lastIndexOf(seps[x]);
+        if (li > 0) return { text: t.slice(0, li).trim(), by: t.slice(li + seps[x].length).trim() };
+      }
+      var low = t.toLowerCase(), tag = ' by ', bi = low.lastIndexOf(tag);
+      if (bi > 0) return { text: t.slice(0, bi).trim(), by: t.slice(bi + tag.length).trim() };
+      return { text: t.trim(), by: '' };
+    }
+    // ---- karma (P2: shinpuru karma rotated) ---------------------------------------------
+    // Per-channel score bank {scores:{uid:n}, seen:{msgId:{counts:{emote:n},first:ts}}}.
+    // Award reads aggregated reaction COUNTS (no reactor identity): positive deltas only,
+    // 24h message lifetime, receiver-blocklist, bot-author exclusion. Giver-side rules
+    // (rate bucket, giver blocklist, self-react exclusion) have no seam -- documented.
+    var KARMA_KEY = 'karma:' + cfg.channelId;
+    var KARMA_LIFETIME_MS = 86400000;
+    var KARMA_SEEN_MAX = 500;
+    function isSnowflakeId(x) {
+      var sid = String(x == null ? '' : x);
+      if (sid.length < 8 || sid.length > 32) return false;
+      for (var i = 0; i < sid.length; i++) if (sid[i] < '0' || sid[i] > '9') return false;
+      return true;
+    }
+    function karmaState() {
+      var k = cfg.karma;
+      if (!k || typeof k !== 'object' || Array.isArray(k)) return { on: false, add: [], del: [], block: [] };
+      function emotes(v) {
+        return (Array.isArray(v) ? v : []).filter(function (x) { return typeof x === 'string' && x.trim().length >= 1 && x.trim().length <= 16; }).map(function (x) { return x.trim(); }).slice(0, 50);
+      }
+      return { on: !!k.on, add: emotes(k.add), del: emotes(k.del),
+        block: (Array.isArray(k.block) ? k.block : []).filter(isSnowflakeId).map(function (x) { return String(x); }).slice(0, 200) };
+    }
+    function setKarmaOn(on) {
+      var k = karmaState(); k.on = !!on; cfg.karma = k;
+      log('[chloe.karma] ' + (k.on ? 'enabled' : 'disabled'));
+      return Promise.resolve({ ok: true, on: k.on });
+    }
+    function addKarmaEmote(which, name) {
+      if (which !== 'add' && which !== 'del') return Promise.resolve({ ok: false, reason: 'which set? karma emotes add|remove <emoji>' });
+      var nm = String(name || '').trim();
+      if (!nm || nm.length > 16) return Promise.resolve({ ok: false, reason: 'give me the emoji to track (one reaction emoji)' });
+      var k = karmaState();
+      if (k[which].indexOf(nm) >= 0) return Promise.resolve({ ok: false, reason: 'already ' + (which === 'add' ? 'giving' : 'removing') + ' karma for ' + nm });
+      k[which].push(nm); cfg.karma = k;
+      return Promise.resolve({ ok: true, which: which, emote: nm });
+    }
+    function dropKarmaEmote(which, name) {
+      if (which !== 'add' && which !== 'del') return Promise.resolve({ ok: false, reason: 'which set? karma emotes add|remove <emoji>' });
+      var nm = String(name || '').trim();
+      var k = karmaState(), ix = k[which].indexOf(nm);
+      if (ix < 0) return Promise.resolve({ ok: false, reason: 'not tracking ' + (nm || 'that emoji') });
+      k[which].splice(ix, 1); cfg.karma = k;
+      return Promise.resolve({ ok: true, which: which, emote: nm });
+    }
+    function blockKarma(uid) {
+      if (!isSnowflakeId(uid)) return Promise.resolve({ ok: false, reason: 'block whom? mention them or give me their user id' });
+      var k = karmaState(), id = String(uid);
+      if (k.block.indexOf(id) >= 0) return Promise.resolve({ ok: false, reason: 'already blocked from karma' });
+      if (k.block.length >= 200) return Promise.resolve({ ok: false, reason: 'karma blocklist is full (200)' });
+      k.block.push(id); cfg.karma = k;
+      return Promise.resolve({ ok: true, blocked: id });
+    }
+    function unblockKarma(uid) {
+      var k = karmaState(), ix = k.block.indexOf(String(uid));
+      if (ix < 0) return Promise.resolve({ ok: false, reason: 'not on the karma blocklist' });
+      k.block.splice(ix, 1); cfg.karma = k;
+      return Promise.resolve({ ok: true, unblocked: String(uid) });
+    }
+    function getKarmaBank() {
+      return Promise.resolve(store.get(KARMA_KEY)).then(function (v) {
+        if (v == null) return { scores: {}, seen: {} };
+        var c = cleanKarmaBank(v);
+        if (c) { if (c.dropped) log('[chloe.store] karma bank: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies')); return c.bank; }
+        return quarantineStore(KARMA_KEY, v, 'bad root shape').then(function () { return { scores: {}, seen: {} }; });
+      }, function (e) { log('[chloe.store] karma read failed, using empty (' + ((e && e.message) || e) + ')'); return { scores: {}, seen: {} }; });
+    }
+    function karmaScore(uid) {
+      return getKarmaBank().then(function (b) { return b.scores[String(uid)] || 0; });
+    }
+    function karmaBoard(top) {
+      var lim = Math.max(1, Math.min(20, (typeof top === 'number') ? top : 10));
+      return getKarmaBank().then(function (b) {
+        return Object.keys(b.scores).map(function (u) { return { uid: u, score: b.scores[u] }; })
+          .sort(function (a, c) { return c.score - a.score; }).slice(0, lim);
+      });
+    }
+    function karmaGuildBoard(agg, top) {
+      var lim = Math.max(1, Math.min(20, (typeof top === 'number') ? top : 10));
+      var t = (agg && agg.total && typeof agg.total === 'object') ? agg.total : {};
+      return Promise.resolve(Object.keys(t).map(function (u) { return { uid: u, score: t[u] }; })
+        .sort(function (a, c) { return c.score - a.score; }).slice(0, lim));
+    }
+    function karmaCheckReactions(msg) {
+      var k;
+      try { k = karmaState(); } catch (e) { return Promise.resolve(null); }
+      if (!k.on) return Promise.resolve(null);
+      if (!k.add.length && !k.del.length) return Promise.resolve(null);
+      if (!msg || !msg.id || !msg.author || !msg.author.id || msg.author.bot) return Promise.resolve(null);
+      if (k.block.indexOf(String(msg.author.id)) >= 0) return Promise.resolve(null);
+      var rxns = Array.isArray(msg.reactions) ? msg.reactions : [];
+      if (!rxns.length) return Promise.resolve(null);
+      return getKarmaBank().then(function (b) {
+        try {
+          var now = clock.now(), mid = String(msg.id);
+          var entry = b.seen[mid] || null;
+          var first = (entry && entry.first) || now;
+          var expired = (now - first) > KARMA_LIFETIME_MS;
+          var counts = (entry && entry.counts) || {};
+          var gained = 0;
+          rxns.forEach(function (r) {
+            var nm = r && r.emoji && (r.emoji.name || '');
+            if (!nm) return;
+            var dir = k.add.indexOf(nm) >= 0 ? 1 : (k.del.indexOf(nm) >= 0 ? -1 : 0);
+            if (!dir) return;
+            var c = Math.max(0, r.count || 0), prior = counts[nm] || 0;
+            counts[nm] = c;
+            if (!expired && c > prior) gained += dir * (c - prior);
+          });
+          b.seen[mid] = { counts: counts, first: first };
+          var ids = Object.keys(b.seen);
+          if (ids.length > KARMA_SEEN_MAX) {
+            ids.sort(function (a, c) { return (b.seen[a].first || 0) - (b.seen[c].first || 0); });
+            ids.slice(0, ids.length - KARMA_SEEN_MAX).forEach(function (x) { delete b.seen[x]; });
+          }
+          var auid = String(msg.author.id);
+          if (!gained) return Promise.resolve(store.set(KARMA_KEY, b)).then(function () { return null; });
+          b.scores[auid] = (b.scores[auid] || 0) + gained;
+          return Promise.resolve(store.set(KARMA_KEY, b)).then(function () {
+            log('[chloe.karma] ' + auid + ' ' + (gained > 0 ? '+' : '') + gained);
+            return { awarded: gained };
+          });
+        } catch (e) { return Promise.resolve(null); }
+      }, function () { return null; });
+    }
+    // ---- starboard (P3: shinpuru starboard rotated; builds on the P2 bank) -----
+    // Board config {channel, threshold, emote, karmaGain}; channel '' = disabled
+    // (shinpuru ChannelID posture; other defaults match its getConfig defaults).
+    // Store {entries:{msgId:{boardId,score,author,deleted,first}}}; tombstones are
+    // kept so a re-cross reposts WITHOUT a second karma award (Deleted posture).
+    var STARBOARD_KEY = 'starboard:' + cfg.channelId;
+    var STARBOARD_MAX = 200;
+    function starboardState() {
+      var k = cfg.starboard;
+      if (!k || typeof k !== 'object' || Array.isArray(k)) return { channel: '', threshold: 5, emote: '⭐', karmaGain: 3 };
+      var ch = String(k.channel || '');
+      if (ch && !isSnowflakeId(ch)) ch = '';
+      var th = (typeof k.threshold === 'number') ? k.threshold : 5;
+      if (!(th >= 1 && th <= 100)) th = 5;
+      var em = String(k.emote || '').trim() || '⭐';
+      if (em.length > 16) em = '⭐';
+      var kg = (typeof k.karmaGain === 'number') ? k.karmaGain : 3;
+      if (!(kg >= 0 && kg <= 100)) kg = 3;
+      return { channel: ch, threshold: Math.floor(th), emote: em, karmaGain: Math.floor(kg) };
+    }
+    function setStarboard(patch) {
+      var k = starboardState(), p = patch || {};
+      if (p.channel !== undefined) {
+        var ch = String(p.channel || '');
+        if (ch && !isSnowflakeId(ch)) return Promise.resolve({ ok: false, reason: 'bad board channel -- give me the channel id' });
+        k.channel = ch;
+      }
+      if (p.threshold !== undefined) {
+        var th = Number(p.threshold);
+        if (!(th >= 1 && th <= 100 && Math.floor(th) === th)) return Promise.resolve({ ok: false, reason: 'threshold must be a whole number 1..100' });
+        k.threshold = th;
+      }
+      if (p.emote !== undefined) {
+        var em = String(p.emote || '').trim();
+        if (!em || em.length > 16) return Promise.resolve({ ok: false, reason: 'give me the emote to track (one reaction emoji)' });
+        k.emote = em;
+      }
+      if (p.karmaGain !== undefined) {
+        var kg = Number(p.karmaGain);
+        if (!(kg >= 0 && kg <= 100 && Math.floor(kg) === kg)) return Promise.resolve({ ok: false, reason: 'karma gain must be a whole number 0..100' });
+        k.karmaGain = kg;
+      }
+      cfg.starboard = k;
+      log('[chloe.starboard] updated');
+      return Promise.resolve({ ok: true, starboard: k });
+    }
+    function getStarboard() {
+      return Promise.resolve(store.get(STARBOARD_KEY)).then(function (v) {
+        if (v == null) return { entries: {} };
+        var c = cleanStarboard(v);
+        if (c) { if (c.dropped) log('[chloe.store] starboard: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies')); return c.sb; }
+        return quarantineStore(STARBOARD_KEY, v, 'bad root shape').then(function () { return { entries: {} }; });
+      }, function (e) { log('[chloe.store] starboard read failed, using empty (' + ((e && e.message) || e) + ')'); return { entries: {} }; });
+    }
+    function pruneStarboard(sb) {
+      var ids = Object.keys(sb.entries);
+      if (ids.length <= STARBOARD_MAX) return;
+      ids.sort(function (a, c) { return (((sb.entries[a] || {}).first) || 0) - (((sb.entries[c] || {}).first) || 0); });
+      ids.slice(0, ids.length - STARBOARD_MAX).forEach(function (x) { delete sb.entries[x]; });
+    }
+    function starboardBoardEmbed(m, count, emote) {
+      var author = (m.author && (m.author.username || m.author.id)) || 'someone';
+      var text = String(m.content || '').trim().slice(0, 1500);
+      if (!text) text = '(no text -- media or embed only)';
+      var glink = (cfg.guildId && m.id) ? '\n[jump to message](https://discord.com/channels/' + cfg.guildId + '/' + cfg.channelId + '/' + m.id + ')' : '';
+      return embedFor(emote + ' x' + count, '"' + text + '"\n-- ' + author + glink);
+    }
+    function starboardAwardKarma(uid, gain) {
+      return getKarmaBank().then(function (b) {
+        if (!b || !b.scores) return null;
+        if (karmaState().block.indexOf(String(uid)) >= 0) return null;
+        b.scores[String(uid)] = (b.scores[String(uid)] || 0) + gain;
+        return Promise.resolve(store.set(KARMA_KEY, b)).then(function () {
+          log('[chloe.starboard] karma +' + gain + ' to ' + uid);
+          return { awarded: gain };
+        });
+      }, function () { return null; });
+    }
+    function starboardCheckReactions(msg) {
+      var k;
+      try { k = starboardState(); } catch (e) { return Promise.resolve(null); }
+      if (!k.channel) return Promise.resolve(null);
+      if (typeof cfg.sendEmbed !== 'function' || typeof cfg.editEmbed !== 'function' || typeof cfg.deleteMessage !== 'function') return Promise.resolve(null);
+      if (!msg || !msg.id || !msg.author || !msg.author.id || msg.author.bot) return Promise.resolve(null);
+      var rxns = Array.isArray(msg.reactions) ? msg.reactions : [];
+      var count = 0;
+      rxns.forEach(function (r) {
+        if (r && r.emoji && r.emoji.name === k.emote) count = Math.max(count, r.count || 0);
+      });
+      var mid = String(msg.id);
+      return getStarboard().then(function (sb) {
+        try {
+          var entry = sb.entries[mid] || null;
+          if (!entry && count >= k.threshold) {
+            return Promise.resolve(cfg.sendEmbed(k.channel, starboardBoardEmbed(msg, count, k.emote))).then(function (posted) {
+              var bid = posted && posted.id ? String(posted.id) : null;
+              if (!bid) return null;
+              sb.entries[mid] = { boardId: bid, score: count, author: String(msg.author.id), deleted: false, first: clock.now() };
+              pruneStarboard(sb);
+              return Promise.resolve(store.set(STARBOARD_KEY, sb)).then(function () {
+                log('[chloe.starboard] posted ' + mid + ' -> ' + bid);
+                if (k.karmaGain > 0) return starboardAwardKarma(String(msg.author.id), k.karmaGain);
+                return null;
+              });
+            }, function () { return null; });
+          }
+          if (entry && !entry.deleted && count >= k.threshold && count !== entry.score) {
+            return Promise.resolve(cfg.editEmbed(k.channel, entry.boardId, starboardBoardEmbed(msg, count, k.emote))).then(function () { return true; }, function () { return false; }).then(function () {
+              entry.score = count;
+              return Promise.resolve(store.set(STARBOARD_KEY, sb)).then(function () { return { updated: true }; });
+            });
+          }
+          if (entry && !entry.deleted && count < k.threshold) {
+            var gone = entry.boardId;
+            return Promise.resolve(cfg.deleteMessage(k.channel, gone)).then(function () { return true; }, function () { return false; }).then(function () {
+              entry.deleted = true;
+              return Promise.resolve(store.set(STARBOARD_KEY, sb)).then(function () { return { removed: true }; });
+            });
+          }
+          if (entry && entry.deleted && count >= k.threshold) {
+            return Promise.resolve(cfg.sendEmbed(k.channel, starboardBoardEmbed(msg, count, k.emote))).then(function (posted2) {
+              var bid2 = posted2 && posted2.id ? String(posted2.id) : null;
+              if (!bid2) return null;
+              sb.entries[mid] = { boardId: bid2, score: count, author: String(msg.author.id), deleted: false, first: entry.first };
+              pruneStarboard(sb);
+              return Promise.resolve(store.set(STARBOARD_KEY, sb)).then(function () { return { reposted: true }; });
+            }, function () { return null; });
+          }
+          return null;
+        } catch (e) { return Promise.resolve(null); }
+      }, function () { return null; });
+    }
+    // ---- user reports (P4: shinpuru report rotated) --------------------------------
+    // Moderation reports {next, items:[{id,type,user,reason,by,at,expires}], pending}.
+    // Single pending slot (latest stage wins, 5min window, any mod confirms).
+    // Expiry is swept lazily on list/create (no new cron); cap refuses, never drops.
+    var REPORTS_KEY = 'reports:' + cfg.channelId;
+    var REPORTS_MAX = 500;
+    var REPORT_STAGE_MS = 300000;
+    function getReports() {
+      return Promise.resolve(store.get(REPORTS_KEY)).then(function (v) {
+        if (v == null) return { next: 1, items: [], pending: null };
+        var c = cleanReports(v);
+        if (c) {
+          if (c.dropped) log('[chloe.store] reports: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies'));
+          return c.rec;
+        }
+        return quarantineStore(REPORTS_KEY, v, 'bad root shape').then(function () { return { next: 1, items: [], pending: null }; });
+      }, function (e) { log('[chloe.store] reports read failed, using empty (' + ((e && e.message) || e) + ')'); return { next: 1, items: [], pending: null }; });
+    }
+    function setReports(r) { return Promise.resolve(store.set(REPORTS_KEY, r)).then(function () { return r; }); }
+    function sweepReports(r, now) {
+      var kept = [], dropped = 0;
+      r.items.forEach(function (it) { if (it.expires && it.expires <= now) dropped++; else kept.push(it); });
+      if (dropped) r.items = kept;
+      return dropped;
+    }
+    function reportAdd(type, user, reason, byId, expiresMs) {
+      var t = String(type || '').toLowerCase();
+      if (t !== 'warn' && t !== 'ad') return Promise.resolve({ ok: false, reason: 'type must be warn or ad' });
+      if (!isSnowflakeId(user)) return Promise.resolve({ ok: false, reason: 'report whom? mention the user' });
+      var rs = String(reason || '').trim().slice(0, 500);
+      if (!rs) return Promise.resolve({ ok: false, reason: 'give me the reason -- reports need one' });
+      var ex = (expiresMs == null) ? null : Number(expiresMs);
+      if (ex !== null && (!(ex > 0) || ex > 366 * 86400000)) return Promise.resolve({ ok: false, reason: 'expiry must be within a year' });
+      return getReports().then(function (r) {
+        sweepReports(r, clock.now());
+        if (r.items.length >= REPORTS_MAX) return { ok: false, reason: 'report store is full (500) -- revoke old ones first' };
+        var now = clock.now();
+        var rec = { id: r.next, type: t, user: String(user), reason: rs, by: String(byId || ''), at: now, expires: ex ? (now + ex) : null, status: 'active' };
+        r.items.push(rec); r.next += 1;
+        return setReports(r).then(function () {
+          log('[chloe.report] filed #' + rec.id);
+          return { ok: true, value: rec };
+        });
+      });
+    }
+    function reportList(user) {
+      return getReports().then(function (r) {
+        var dropped = sweepReports(r, clock.now());
+        function done() {
+          // P8: soft-deleted tombstones stay in the store but never list (titanbot getWarnings parity).
+          return { ok: true, value: r.items.filter(function (it) { return it.user === String(user) && it.status !== 'deleted'; }) };
+        }
+        if (dropped) return setReports(r).then(done);
+        return done();
+      });
+    }
+    function reportStageRevoke(id, byId) {
+      var n = Number(id);
+      return getReports().then(function (r) {
+        var hit = null;
+        for (var i = 0; i < r.items.length; i++) if (r.items[i].id === n) { hit = r.items[i]; break; }
+        if (!hit) return { ok: false, reason: 'no report #' + (isFinite(n) ? n : String(id)) };
+        if (hit.status === 'deleted') return { ok: false, reason: 'report #' + n + ' is already revoked' };
+        r.pending = { id: n, by: String(byId || ''), at: clock.now() };
+        return setReports(r).then(function () {
+          return { ok: true, value: { id: n, type: hit.type, user: hit.user, stagedBy: r.pending.by } };
+        });
+      });
+    }
+    function reportConfirmRevoke(id, byId, reason) {
+      var n = Number(id), now = clock.now();
+      return getReports().then(function (r) {
+        var p = r.pending;
+        if (!p || p.id !== n) return { ok: false, reason: 'nothing staged for #' + n + ' -- stage it first: report revoke ' + n };
+        if ((now - p.at) > REPORT_STAGE_MS) {
+          r.pending = null;
+          return setReports(r).then(function () { return { ok: false, reason: 'the staged revocation for #' + n + ' expired -- stage it again' }; });
+        }
+        var ix = -1;
+        for (var i = 0; i < r.items.length; i++) if (r.items[i].id === n) { ix = i; break; }
+        if (ix < 0) {
+          r.pending = null;
+          return setReports(r).then(function () { return { ok: false, reason: 'report #' + n + ' is already gone' }; });
+        }
+        var gone = r.items[ix];
+        if (gone.status === 'deleted') {
+          r.pending = null;
+          return setReports(r).then(function () { return { ok: false, reason: 'report #' + n + ' is already revoked' }; });
+        }
+        // P8: soft-delete (titanbot warningService rotated) — the tombstone stays
+        // in the store so history survives; reportList hides it, cleanReports keeps it.
+        gone.status = 'deleted';
+        gone.revokedBy = String(byId || '');
+        gone.revokedAt = now;
+        gone.revokeReason = String(reason || '').trim().slice(0, 200);
+        r.pending = null;
+        return setReports(r).then(function () {
+          var why = '#' + n + ' (' + gone.type + ', <@' + gone.user + '>) revoked';
+          var rr = String(reason || '').trim().slice(0, 200);
+          why += rr ? (': ' + rr) : ' (no reason given)';
+          return appendModLog({ at: now, byModId: String(byId || ''), action: 'report-revoke', reason: why }).then(function () {
+            log('[chloe.report] revoked #' + n);
+            return { ok: true, value: gone };
+          });
+        });
+      });
+    }
+    function parseReportDur(tok) {
+      var r = parseDuration(tok, { units: 'mhd', maxMs: 366 * 86400000 });
+      if (!r.ok) return r.oob ? -1 : null;
+      return r.ms;
+    }
     // ---- reaction significance (size-relative) ----------------------------------------------
     // A raw reaction count is meaningless without the room size: 2 reactions in a 50-person server is
     // a strong signal; 2 in a 5000-person server is noise. The threshold scales with member count
@@ -1832,7 +2727,7 @@
         var valence = posHit > negHit ? 1 : (negHit > posHit ? -1 : 0);
         if (valence !== 0) fbChain = recordFeedback(styleOf(msg.content), valence);
       }
-      return affectChain.then(function () { return fbChain; }).then(function () { return creditPositiveReactions(msg); }).then(function () { return procCheckReactions(msg); }).then(function () { return summonCheckReactions(msg); }).then(function () { return scoreMessageReactions(msg); });
+      return affectChain.then(function () { return fbChain; }).then(function () { return creditPositiveReactions(msg); }).then(function () { return procCheckReactions(msg); }).then(function () { return summonCheckReactions(msg); }).then(function () { return scoreMessageReactions(msg); }).then(function () { return karmaCheckReactions(msg); }).then(function () { return starboardCheckReactions(msg); });
     }
     function scoreMessageReactions(msg) {
       var top = null;
@@ -1862,6 +2757,7 @@
     var lastPaintAt = 0;                 // last image delivery (image clock — independent of the text clock)
     var engageMode = (cfg.engageMode === 'locked' || cfg.engageMode === 'open') ? cfg.engageMode : 'normal';
     var lastCmdAt = {};                  // per-command last-run clock (for entry.cooldownMs)
+    var stalledCmds = {};                // R10: one stalled invocation per verb (stall mode; swept when the cooldown clears)
     var lastActAt = 0;                   // global last-action clock (light global gap + volunteer cooldown)
     var startedAt = 0;                   // when the loop started (drives the greeting settle window)
     var startupPending = true;           // the first poll after start handles a history backlog specially (image clamp)
@@ -2099,6 +2995,31 @@
       return s;
     }
     function imageEnabled() { return cfg.image && typeof cfg.paint === 'function' && typeof cfg.sendImage === 'function' && typeof cfg.send === 'function'; }
+    // ---- P16: long-text→image (over-threshold replies post as a rendered card) ----
+    // cfg.longTextImage {on, threshold} (default on/1500, clamped 500..4000).
+    // Only the reply lane uses it; renders via cfg.renderLongText (wiring owns
+    // the canvas — headless code has none), posts via the existing sendImage
+    // multipart path. Every fail-open: image pipeline off, no renderer, render
+    // null/throw → today's plain-text send.
+    function longTextState() {
+      var m = (cfg.longTextImage && typeof cfg.longTextImage === 'object' && !Array.isArray(cfg.longTextImage)) ? cfg.longTextImage : {};
+      var th = Math.round(Number(m.threshold));
+      if (!isFinite(th)) th = 1500;
+      return { on: m.on !== false, threshold: Math.max(500, Math.min(4000, th)) };
+    }
+    function longTextPlan(text) {
+      var st = longTextState();
+      if (!st.on) return { post: 'text' };
+      if (String(text || '').length <= st.threshold) return { post: 'text' };
+      if (!imageEnabled()) return { post: 'text' };
+      if (typeof cfg.renderLongText !== 'function') return { post: 'text' };
+      return { post: 'image' };
+    }
+    function longTextCaption(text) {
+      var s = String(text == null ? '' : text);
+      if (s.length <= 200) return s;
+      return s.slice(0, 180).trim() + ' … (full reply in the image)';
+    }
     function scrubDiscordTokens(c) {
       return String(c || '')
         .replace(/<@!?\d+>/g, ' ')       // user mentions
@@ -2338,6 +3259,47 @@
       }
       return { ok: true, emojis: kept };
     }
+    function volunteerState() {
+      var p = Number(cfg.volunteerProbability);
+      if (!isFinite(p)) p = 1;
+      p = Math.max(0, Math.min(1, p));
+      var wl = (Array.isArray(cfg.volunteerWhitelist) ? cfg.volunteerWhitelist : []).filter(function (x) { return isSnowflakeId(x); }).map(String).slice(0, 200);
+      return { probability: p, whitelistOnly: cfg.volunteerWhitelistOnly === true, whitelist: wl };
+    }
+    function setVolunteerProbability(p) {
+      var n = Number(p);
+      if (!isFinite(n)) return { ok: false, reason: 'probability must be a number 0..1 (1 = always volunteer, 0 = never)' };
+      n = Math.max(0, Math.min(1, n));
+      cfg.volunteerProbability = n;
+      return { ok: true, value: n };
+    }
+    function setVolunteerWhitelistOnly(on) {
+      cfg.volunteerWhitelistOnly = !!on;
+      return { ok: true, value: cfg.volunteerWhitelistOnly };
+    }
+    function addVolunteerWhitelist(uid) {
+      var id = String(uid == null ? '' : uid).trim();
+      if (!isSnowflakeId(id)) return { ok: false, reason: 'which user? give me their user id (8-32 digits)' };
+      var wl = volunteerState().whitelist;
+      if (wl.indexOf(id) >= 0) return { ok: false, reason: 'already on the volunteer whitelist' };
+      if (wl.length >= 200) return { ok: false, reason: 'volunteer whitelist is full (200 users)' };
+      wl.push(id); cfg.volunteerWhitelist = wl;
+      return { ok: true, value: wl.slice() };
+    }
+    function dropVolunteerWhitelist(uid) {
+      var id = String(uid == null ? '' : uid).trim();
+      var wl = volunteerState().whitelist;
+      if (wl.indexOf(id) < 0) return { ok: false, reason: 'not on the volunteer whitelist' };
+      wl = wl.filter(function (x) { return x !== id; }); cfg.volunteerWhitelist = wl;
+      return { ok: true, value: wl.slice() };
+    }
+    function volunteerGateDecision(st, authorId, isModFlag, roll) {
+      var s = st || { probability: 1, whitelistOnly: false, whitelist: [] };
+      if (s.whitelistOnly && !isModFlag && (s.whitelist || []).indexOf(String(authorId)) < 0) return { ok: false, why: 'not on the volunteer whitelist' };
+      var p = (typeof s.probability === 'number' && isFinite(s.probability)) ? Math.max(0, Math.min(1, s.probability)) : 1;
+      if (!(Number(roll) < p)) return { ok: false, why: 'probability roll missed (' + p + ')' };
+      return { ok: true };
+    }
     function volunteerPrefilter(g, ring) {
       var text = String((g && g.content) || '').trim();
       var bare = text.replace(/<a?:\w+:\d+>/g, '').replace(/[\p{Extended_Pictographic}\u200d\ufe0f]/gu, '').trim();
@@ -2357,6 +3319,12 @@
       }
       // 2. it's mid bot-loop damping — volunteering would feed the loop  (LEGACY path: OFF or converse error)
       if (botLoopReplyChance() < 0.5) return { skip: true, why: 'bot-loop damping' };
+      // AV-R3: cold/unanswered room (converse's own stream; empty when OFF, so this
+      // is a no-op with the engine off — byte-identical). Addressed lines never reach here.
+      var damp = 1;
+      try { damp = (converse && typeof converse.disengage === 'function') ? converse.disengage(clock.now()) : 1; } catch (eD) { damp = 1; }
+      if (!(damp >= 0)) damp = 1;
+      if (damp <= 0.15) return { skip: true, why: 'disengaged room' };
       // 3. a clearly private two-person back-and-forth between OTHER people
       if (isTwoPersonExchange(ring)) return { skip: true, why: 'two-person exchange' };
       // 4. nothing that invites entry (no question, no opinion bid, not very long) AND the room is
@@ -2394,15 +3362,312 @@
       while ((m = re.exec(String(s || ''))) !== null) { out.push(m[1]); if (re.lastIndex === m.index) re.lastIndex++; }
       return out;
     }
+    // ---- R2: domain-pattern helpers (pajbot linkchecker parity, fetch-bits omitted) ----
+    // A domain pattern is "example.com" or "example.com/path". Subdomain match:
+    // sub.example.com matches example.com (but not notexample.com); subpath
+    // match: /docs/a matches /docs (but /docs2 does not). No network, pure text.
+    var DOMAIN_CACHE_TTL_MS = 20000, DOMAIN_CACHE_MAX = 200;   // pajbot: 20s delayed-delete cache
+    var domainHitCache = {}, domainHitOrder = [];
+    function resetDomainCache() { domainHitCache = {}; domainHitOrder = []; }   // rules/allow mutated
+    function domainCacheInfo() { return { size: domainHitOrder.length }; }
+    function domainCacheStore(key, host, path, exempt) {
+      if (!domainHitCache[key]) {
+        domainHitOrder.push(key);
+        while (domainHitOrder.length > DOMAIN_CACHE_MAX) { var old = domainHitOrder.shift(); delete domainHitCache[old]; }
+      }
+      domainHitCache[key] = { at: clock.now(), host: host, path: path, exempt: exempt };
+    }
+    function parseDomainPattern(p) {
+      // → {ok, domain, path} | {ok:false, reason}. Canonical: lowercase domain,
+      // leading www. stripped (pajbot is_subdomain), path ''/'/' → null.
+      var s = String(p == null ? '' : p).trim().slice(0, 500);
+      function refuse() { return { ok: false, reason: 'that is not a domain pattern — use example.com or example.com/path' }; }
+      if (!s) return refuse();
+      s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');   // strip scheme
+      s = s.split(/[?#]/)[0];                          // drop query/fragment
+      var slash = s.indexOf('/');
+      var dom = ((slash < 0 ? s : s.slice(0, slash)) || '').trim().toLowerCase().replace(/\.+$/, '');
+      var path = slash < 0 ? null : s.slice(slash);
+      if (dom.indexOf('www.') === 0) dom = dom.slice(4);
+      if (!dom || /\s/.test(dom)) return refuse();
+      if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(dom)) return refuse();
+      if (path) {
+        path = '/' + path.replace(/^\/+/, '').replace(/\/+$/, '');
+        if (path === '/' || !path) path = null;
+      }
+      return { ok: true, domain: dom, path: path };
+    }
+    function splitUrlToken(t) {
+      var s = String(t || '').trim();
+      s = s.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+      var cut = s.search(/[/?#]/);
+      var host = (cut < 0 ? s : s.slice(0, cut)).toLowerCase().replace(/\.+$/, '').replace(/:\d+$/, '');
+      var path = (cut < 0 || s.charAt(cut) !== '/') ? '/' : s.slice(cut).split(/[?#]/)[0];
+      if (!path) path = '/';
+      return { host: host, path: path.charAt(0) === '/' ? path : '/' + path };
+    }
+    function isSubdomainHost(host, pat) {
+      var y = String(pat || '').toLowerCase();
+      if (y.indexOf('www.') === 0) y = y.slice(4);
+      return host === y || host.slice(-(y.length + 1)) === '.' + y;
+    }
+    function isSubpathOf(path, pat) {
+      var y = String(pat || '');
+      if (y.charAt(0) !== '/') y = '/' + y;
+      if (y.length > 1) y = y.replace(/\/+$/, '');
+      if (y === '/' || !y) return true;
+      return path === y || path.indexOf(y + '/') === 0;
+    }
+    function domainHostPathMatches(host, path, entry) {
+      var pp = (typeof entry === 'string') ? parseDomainPattern(entry) : entry;
+      if (!pp || !pp.ok) return false;   // unparseable inert (never throws, never matches)
+      if (!host || !isSubdomainHost(host, pp.domain)) return false;
+      if (pp.path && !isSubpathOf(path, pp.path)) return false;
+      return true;
+    }
+    function domainEntryMatchesToken(token, entry) {
+      var sp = splitUrlToken(token);
+      if (!sp.host) return false;
+      return domainHostPathMatches(sp.host, sp.path, entry);
+    }
+    function domainTokenInfo(token) {
+      var key = String(token).replace(/\/+$/, '').toLowerCase();
+      var ce = domainHitCache[key];
+      if (ce && (clock.now() - ce.at) < DOMAIN_CACHE_TTL_MS) return ce;
+      var sp = splitUrlToken(token);
+      var exempt = false;
+      if (sp.host) {
+        var allow = Array.isArray(cfg.linkAllow) ? cfg.linkAllow : [];
+        for (var i = 0; i < allow.length; i++) {
+          if (domainHostPathMatches(sp.host, sp.path, allow[i])) { exempt = true; break; }
+        }
+      }
+      domainCacheStore(key, sp.host, sp.path, exempt);
+      return domainHitCache[key];
+    }
+    function linkAllowExempts(token) {
+      var sp = splitUrlToken(token);
+      if (!sp.host) return false;
+      var allow = Array.isArray(cfg.linkAllow) ? cfg.linkAllow : [];
+      for (var i = 0; i < allow.length; i++) {
+        if (domainHostPathMatches(sp.host, sp.path, allow[i])) return true;
+      }
+      return false;
+    }
+    // ---- R3: parameterized rule types (pajbot massping/maxmsglength/casechecker/emotelimit/repspam rotated) ----
+    // Params arrive in the pattern slot as `key=value …` (missing keys → defaults).
+    // Ranges mirror pajbot constraints; defaults mirror pajbot defaults except
+    // length (Discord allows 2000-char messages; pajbot's 400 assumed Twitch 500).
+    var AUTOMOD_PARAM_TYPES = {
+      length: { max: { min: 1, max: 4000, def: 500 } },
+      caps: { maxAbs: { min: 0, max: 500, def: 50 }, pct: { min: 0, max: 100, def: 60 }, minCount: { min: 0, max: 500, def: 8 }, lower: { min: 0, max: 1, def: 0 } },
+      mentions: { max: { min: 1, max: 100, def: 5 } },
+      emotes: { max: { min: 1, max: 100, def: 15 } },
+      repeat: { minLen: { min: 0, max: 2000, def: 50 }, minUnique: { min: 1, max: 100, def: 3 }, maxReps: { min: 1, max: 100, def: 4 }, minGroup: { min: 1, max: 100, def: 2 } }
+    };
+    function autoModParamType(t) { return AUTOMOD_PARAM_TYPES[t] || null; }
+    function parseAutoModParams(type, text) {
+      var spec = AUTOMOD_PARAM_TYPES[type];
+      if (!spec) return { ok: false, reason: 'unknown parameterized rule type "' + String(type).slice(0, 20) + '"' };
+      function rangeLine() {
+        return Object.keys(spec).map(function (k) { return k + '=' + spec[k].min + '..' + spec[k].max + ' (default ' + spec[k].def + ')'; }).join(', ');
+      }
+      function refuse(why) { return { ok: false, reason: why + ' — ' + type + ' takes ' + rangeLine() }; }
+      var params = {};
+      Object.keys(spec).forEach(function (k) { params[k] = spec[k].def; });
+      var s = String(text == null ? '' : text).trim();
+      if (s) {
+        var toks = s.split(/[\s,]+/).filter(Boolean);
+        for (var i = 0; i < toks.length; i++) {
+          var m = toks[i].match(/^([A-Za-z]+)=(-?\d+)$/);
+          if (!m) return refuse('"' + toks[i].slice(0, 30) + '" is not key=value');
+          var k = m[1], v = parseInt(m[2], 10);
+          if (!spec[k]) return refuse('unknown key "' + k.slice(0, 20) + '"');
+          if (!isFinite(v) || v < spec[k].min || v > spec[k].max) return refuse('"' + k + '" must be ' + spec[k].min + '..' + spec[k].max);
+          params[k] = v;
+        }
+      }
+      var canon = Object.keys(spec).map(function (k) { return k + '=' + params[k]; }).join(' ');
+      return { ok: true, params: params, canon: canon };
+    }
+    function autoModParams(rule) {
+      // Effective params: stored params merged over defaults (fail-safe for
+      // hand-made legacy rules that lack a params object).
+      var spec = AUTOMOD_PARAM_TYPES[(rule && rule.type) || ''];
+      var out = {};
+      if (!spec) return out;
+      Object.keys(spec).forEach(function (k) { out[k] = spec[k].def; });
+      var p = rule && rule.params;
+      if (p && typeof p === 'object') Object.keys(out).forEach(function (k) { if (isFinite(p[k]) && p[k] >= spec[k].min && p[k] <= spec[k].max) out[k] = p[k]; });
+      return out;
+    }
+    // pajbot repspam ignored-characters + word-frequency group detection (pure text).
+    function repeatSpamHit(raw, prm) {
+      if (raw.length < prm.minLen) return false;
+      var words = raw.split(' ').map(function (w) { return w.replace(/[\uDB40\uDC00.\-]/g, '').trim(); }).filter(function (w) { return w.length > 0; });
+      var uniq = {};
+      words.forEach(function (w) { uniq[w] = true; });
+      if (Object.keys(uniq).length < prm.minUnique) return false;
+      var freq = {};
+      words.forEach(function (w) { freq[w] = (freq[w] || 0) + 1; });
+      var groups = {};
+      Object.keys(freq).forEach(function (w) { var f = freq[w]; (groups[f] = groups[f] || []).push(w); });
+      return Object.keys(groups).some(function (f) { return groups[f].length >= prm.minGroup && Number(f) > prm.maxReps; });
+    }
+    // P10: sensitive-words rule type (langbot sensitive-words + carbot slugify rotated).
+    // Leet-speak normalization in two modes: WORD-LIST mode (forList=true) maps @
+    // to 'a' unconditionally (a listed "@dmin" means admin); MESSAGE mode treats
+    // @/# with a non-alphanumeric neighbor or string edge as separators instead
+    // (mentions and hash-tags split) and only word-internal @ stays leet-a.
+    // Zero-width chars are stripped in both modes; every other non-alphanumeric
+    // folds to a word separator. Matching is whole-token against the rule's word
+    // list — never substring, so "class" does not trip on "ass". Message matching
+    // is the UNION of both modes (listed "@dmin" still catches "@dmin" evasion
+    // while mentions keep splitting). Always on for this type (no params).
+    var SENSITIVE_WORD_MAX = 50, SENSITIVE_WORD_LEN = 60;
+    var SENSITIVE_LEET = { '4': 'a', '@': 'a', '3': 'e', '1': 'i', '!': 'i', '0': 'o', '7': 't', '+': 't', '5': 's', '$': 's', '8': 'b', '6': 'g', '9': 'g', '2': 'z' };
+    function sensitiveNormalize(s, forList) {
+      var t = String(s == null ? '' : s).toLowerCase();
+      t = t.replace(/[\u200b-\u200d\ufeff]/g, '');
+      if (!forList) t = t.replace(/(^|[^a-z0-9])[@#]/g, '$1 ').replace(/[@#]([^a-z0-9]|$)/g, ' $1');
+      var out = '';
+      for (var i = 0; i < t.length; i++) { var c = t[i]; out += SENSITIVE_LEET[c] || c; }
+      return out.replace(/[^a-z0-9]+/g, ' ').replace(/ +/g, ' ').trim();
+    }
+    function parseSensitiveWords(pattern) {
+      var seen = {}, words = [];
+      sensitiveNormalize(pattern, true).split(' ').forEach(function (n) {
+        if (!n || n.length > SENSITIVE_WORD_LEN) return;
+        if (!seen[n]) { seen[n] = 1; words.push(n); }
+      });
+      words = words.slice(0, SENSITIVE_WORD_MAX);
+      if (!words.length) return { ok: false, reason: 'a sensitive rule needs at least one word' };
+      return { ok: true, words: words, canon: words.join(' ') };
+    }
+    function sensitiveHit(raw, words) {
+      if (!words || !words.length) return false;
+      var hayMsg = ' ' + sensitiveNormalize(raw, false) + ' ';
+      var hayList = ' ' + sensitiveNormalize(raw, true) + ' ';
+      for (var i = 0; i < words.length; i++) { var w = ' ' + words[i] + ' '; if (hayMsg.indexOf(w) >= 0 || hayList.indexOf(w) >= 0) return true; }
+      return false;
+    }
+    // P13: outbound sensitive scan — OUR composed text checked against the P10
+    // word list on the send path, fail-closed. Collects words from every live
+    // `sensitive` rule (stored o.words preferred, re-parsed for hand-made
+    // legacy rules); non-sensitive rule types never contribute.
+    function outboundSensitiveWords() {
+      var out = [], seen = {};
+      (cfg.autoModRules || []).forEach(function (r) {
+        if (!r || r.type !== 'sensitive') return;
+        var wl = (r.words && r.words.length) ? r.words : (parseSensitiveWords(r.pattern).words || []);
+        wl.forEach(function (w) { if (w && !seen[w]) { seen[w] = 1; out.push(w); } });
+      });
+      return out;
+    }
+    // Returns the matched word, or null when clean (or when no sensitive rule
+    // exists — the scan is inert until a mod adds one).
+    function outboundSensitiveHit(text) {
+      var words = outboundSensitiveWords();
+      if (!words.length) return null;
+      var hayMsg = ' ' + sensitiveNormalize(text, false) + ' ';
+      var hayList = ' ' + sensitiveNormalize(text, true) + ' ';
+      for (var i = 0; i < words.length; i++) { var w = ' ' + words[i] + ' '; if (hayMsg.indexOf(w) >= 0 || hayList.indexOf(w) >= 0) return words[i]; }
+      return null;
+    }
+    // pajbot casechecker parity: absolute caps first, then min-count-gated
+    // percentages over the FULL message length; lower direction opt-in (lower=1)
+    // because lowercase runs through every normal sentence (upstream defaults it off).
+    function capsHit(raw, prm) {
+      var up = (raw.match(/[A-Z]/g) || []).length, lo = (raw.match(/[a-z]/g) || []).length, n = raw.length || 1;
+      if (up >= prm.maxAbs) return true;
+      if (up >= prm.minCount && (up / n) * 100 >= prm.pct) return true;
+      if (prm.lower) {
+        if (lo >= prm.maxAbs) return true;
+        if (lo >= prm.minCount && (lo / n) * 100 >= prm.pct) return true;
+      }
+      return false;
+    }
+    // G9: nested-quantifier guard (white-hat get-ahead). A regex like (a+)+$ or (x*)*
+    // backtracks catastrophically per message. Mods-only authorship makes this a
+    // rogue-mod self-DoS, but the fix is a cheap refuse at add-time + inert on read.
+    // Pure, headless-testable. Benign groups ((ab)+, (a|b), https?://) pass.
+    function regexUnsafeNested(pattern) {
+      var s = String(pattern || '');
+      var depth = 0, innerQuant = [], escaped = false, inClass = false, prevSig = '';
+      for (var i = 0; i < s.length; i++) {
+        var ch = s[i];
+        if (escaped) { escaped = false; continue; }
+        if (ch === '\\') { escaped = true; continue; }
+        if (ch === '[' && !inClass) { inClass = true; continue; }
+        if (ch === ']' && inClass) { inClass = false; continue; }
+        if (inClass) continue;
+        var prev = prevSig; prevSig = ch;
+        if (ch === '(') { depth++; innerQuant[depth] = false; continue; }
+        if (ch === ')') {
+          var had = !!innerQuant[depth];
+          var nx = s[i + 1];
+          if (had && (nx === '+' || nx === '*' || nx === '{')) return true;
+          if (depth > 0) depth--;
+          continue;
+        }
+        if ((ch === '+' || ch === '*' || ch === '?') && depth > 0 && prev !== '(') innerQuant[depth] = true;
+      }
+      return false;
+    }
+    function cleanAutoModRule(r) {
+      // R4: chat-verb twin of wiring config.setAutoModRules validation (same
+      // caps, same whitelists). Returns a clean rule or null (missing pattern).
+      if (!r || (!r.pattern && !autoModParamType(r.type))) return null;
+      var type = (r.type === 'regex' || r.type === 'confusables' || r.type === 'link' || r.type === 'domain' || r.type === 'sensitive' || autoModParamType(r.type)) ? r.type : 'text';
+      if (type === 'regex' && regexUnsafeNested(r.pattern)) return null;   // G9: catastrophic-backtracking shape goes inert on every path (add refuses loudly, panel/load degrades safe)
+      var action = (r.action === 'timeout' || r.action === 'softban' || r.action === 'clear' || r.action === 'warn') ? r.action : 'ignore';
+      var o = { pattern: String(r.pattern).slice(0, 500), type: type, action: action };
+      if (autoModParamType(type)) {
+        var pp = parseAutoModParams(type, r.pattern);
+        if (!pp || !pp.ok) return null;   // bad params: inert (add-path refuses; panel twin attaches defaults)
+        o.pattern = pp.canon.slice(0, 500); o.params = pp.params;
+      }
+      if (type === 'domain') {
+        var dp = parseDomainPattern(o.pattern);
+        if (!dp || !dp.ok) return null;   // bad domain pattern: inert (add-path refuses; panel twin passes through inert)
+        o.pattern = (dp.domain + (dp.path ? dp.path : '')).slice(0, 500);   // canonical form
+      }
+      if (type === 'sensitive') {
+        var sw = parseSensitiveWords(o.pattern);
+        if (!sw || !sw.ok) return null;   // no usable words: inert (add-path refuses; panel twin drops the rule)
+        o.pattern = sw.canon.slice(0, 500); o.words = sw.words;
+      }
+      if (r.durationMs) o.durationMs = Number(r.durationMs) || undefined;
+      if (r.reason) o.reason = String(r.reason).slice(0, 500);
+      return o;
+    }
     function matchAutoMod(content) {
       var raw = String(content || '');
       var rules = cfg.autoModRules || [];
       for (var i = 0; i < rules.length; i++) {
-        var r = rules[i]; if (!r || !r.pattern) continue;
+        var r = rules[i]; if (!r || (!r.pattern && !r.params)) continue;
         var type = r.type || 'text', hit = false;
-        if (type === 'regex') { try { hit = new RegExp(r.pattern, r.flags || 'i').test(raw); } catch (e) { hit = false; log('[chloe.automod] rule #' + i + ' has a bad regex "' + String(r.pattern).slice(0, 120) + '", skipping rule (' + ((e && e.message) || e) + ')'); } }
+        if (type === 'regex') {
+          if (regexUnsafeNested(r.pattern)) { log('[chloe.automod] rule #' + i + ' has a nested-quantifier regex "' + String(r.pattern).slice(0, 120) + '", skipping rule'); continue; }
+          try { hit = new RegExp(r.pattern, r.flags || 'i').test(raw); } catch (e) { hit = false; log('[chloe.automod] rule #' + i + ' has a bad regex "' + String(r.pattern).slice(0, 120) + '", skipping rule (' + ((e && e.message) || e) + ')'); }
+        }
         else if (type === 'confusables') { hit = confusablesNormalize(raw).indexOf(confusablesNormalize(r.pattern)) >= 0; }
         else if (type === 'link') { var needle = confusablesNormalize(r.pattern); hit = extractUrls(raw).some(function (u) { return confusablesNormalize(u).indexOf(needle) >= 0; }); }
+        else if (type === 'length') { hit = raw.length > autoModParams(r).max; }
+        else if (type === 'caps') { hit = capsHit(raw, autoModParams(r)); }
+        else if (type === 'mentions') { hit = (raw.match(/<@!?\d+>|<@&\d+>/g) || []).length > autoModParams(r).max; }
+        else if (type === 'emotes') { hit = (raw.match(/<a?:[a-zA-Z0-9_]+:\d+>/g) || []).length > autoModParams(r).max; }
+        else if (type === 'repeat') { hit = repeatSpamHit(raw, autoModParams(r)); }
+        else if (type === 'sensitive') { var swl = (r.words && r.words.length) ? r.words : (parseSensitiveWords(r.pattern).words || []); hit = sensitiveHit(raw, swl); }
+        else if (type === 'domain') {
+          // R2: subdomain/subpath match per URL token; allow-listed tokens are exempt (per-URL, not per-message).
+          var toks = extractUrls(raw);
+          for (var ti = 0; ti < toks.length; ti++) {
+            var di = domainTokenInfo(toks[ti]);
+            if (di.exempt || !di.host) continue;
+            if (domainHostPathMatches(di.host, di.path, r.pattern)) { hit = true; break; }
+          }
+        }
         else { hit = raw.toLowerCase().indexOf(String(r.pattern).toLowerCase()) >= 0; }
         if (hit) return r;
       }
@@ -2521,10 +3786,94 @@
       applyExpiry(p, now);
       return p.state === 'ignored' || p.state === 'soft-ban' || (p.state === 'timeout' && p.until && now < p.until);
     }
+    // ---- R17: central error taxonomy (refuse-with-remedy sites route here) ----
+    // ERRORS maps a stable type to a hint builder; userError() shapes the
+    // {ok:false, reason} refuse both parsers and (going forward) verbs use.
+    // Every string below is byte-identical to the pre-taxonomy ad-hoc text —
+    // the map centralizes construction, not wording. errorHint() fail-opens
+    // to a generic line on unknown types or builder throws (never throws).
+    var ERRORS = {
+      'bad-duration': { code: 'bad-duration', hint: function (d) {
+        var units = String((d && d.units) || 'smhd').toLowerCase();
+        var minMs = (d && d.minMs != null && isFinite(Number(d.minMs))) ? Number(d.minMs) : null;
+        var maxMs = (d && d.maxMs != null && isFinite(Number(d.maxMs))) ? Number(d.maxMs) : null;
+        var ex = [];
+        if (units.indexOf('s') >= 0) ex.push('30s');
+        if (units.indexOf('m') >= 0) ex.push('10m');
+        if (units.indexOf('h') >= 0) ex.push('2h');
+        if (units.indexOf('d') >= 0) ex.push('7d');
+        var s = 'use a number + unit (' + ex.join(', ') + ')';
+        if (minMs != null && maxMs != null) s += ' between ' + fmtDur(minMs) + ' and ' + fmtDur(maxMs);
+        else if (maxMs != null) s += ' up to ' + fmtDur(maxMs);
+        else if (minMs != null) s += ' of at least ' + fmtDur(minMs);
+        return s;
+      } },
+      'bad-cron': { code: 'bad-cron', hint: function (d) {
+        var rem = 'use 5 fields "min hr dom mon dow" (ranges 0-59 0-23 1-31 1-12 0-6, 7 = Sunday too), e.g. "30 9 * * 1-5"';
+        d = d || {};
+        if (d.kind === 'count') return 'need exactly 5 fields "min hr dom mon dow", got ' + d.got + ' — ' + rem;
+        if (d.kind === 'letters') return 'field "' + d.field + '" must be numbers only ("' + d.value + '" has letters) — ' + rem;
+        return 'field "' + d.field + '" is bad ("' + d.value + '") — ' + rem;
+      } },
+      'bad-count': { code: 'bad-count', hint: function (d) {
+        d = d || {};
+        if (d.kind === 'empty') return 'empty';
+        if (d.kind === 'too-long') return 'too long';
+        if (d.kind === 'too-big') return 'too big';
+        return 'not base-' + d.base;
+      } },
+      'bad-skill-doc': { code: 'bad-skill-doc', hint: function (d) {
+        d = d || {};
+        switch (d.kind) {
+          case 'no-fence': return 'that is not a frontmatter doc — open with a --- line (or use skill add <name> | <triggers> | <text>)';
+          case 'no-close': return 'the frontmatter never closes — add a --- line after the metadata';
+          case 'bad-line': return 'frontmatter line ' + d.line + ' is not key: value — use name:, triggers: or scope:';
+          case 'unknown-key': return 'unknown frontmatter key "' + d.key + '" — use name:, triggers: or scope:';
+          case 'no-name': return 'the frontmatter needs a name: line (1-40 characters)';
+          case 'name-long': return 'keep the name to 40 characters or fewer (it is ' + d.len + ')';
+          case 'no-triggers': return 'the frontmatter needs a triggers: line (comma-separated words)';
+          case 'many-triggers': return 'at most 10 trigger words (it has ' + d.count + ')';
+          case 'trigger-long': return 'trigger "' + d.trig + '" is longer than 40 characters — trim it';
+          case 'trigger-empty': return 'trigger "' + d.trig + '" has no letters or digits — it matches nothing';
+          case 'bad-scope': return 'scope "' + d.scope + '" is unknown — use scope: read-only or scope: task';
+          case 'no-body': return 'the doc needs knowledge text after the closing ---';
+          default: return 'keep the knowledge to 800 characters or fewer (it is ' + d.len + ')';
+        }
+      } }
+    };
+    function errorHint(type, detail) {
+      var e = ERRORS[type];
+      if (!e || typeof e.hint !== 'function') return 'something is off with that — try again';
+      try { return e.hint(detail || {}); } catch (err) { return 'something is off with that — try again'; }
+    }
+    function userError(type, detail, extra) {
+      var rec = { ok: false, reason: errorHint(type, detail) };
+      if (extra && typeof extra === 'object') { for (var k in extra) rec[k] = extra[k]; }
+      return rec;
+    }
+    var DURATION_UNITS = { s: 1000, m: 60000, h: 3600000, d: 86400000 };
+    // ---- R16: unified duration parser (remind/report/giveaway/takesDuration) ----
+    // One grammar (digits + single unit), per-site unit allowlist + min/max caps.
+    // {ok:true, ms} or {ok:false, reason, oob} — reason always names the valid
+    // units AND the bounds (the remedy), so every call site refuses helpfully.
+    // Beats/news intervals are panel-side NUMBERS (wiring Number(intervalMs)) —
+    // no string site exists there (verified noop, nothing to migrate).
+    function parseDuration(text, opts) {
+      opts = opts || {};
+      var units = String(opts.units || 'smhd').toLowerCase();
+      var minMs = (opts.minMs != null && isFinite(Number(opts.minMs))) ? Number(opts.minMs) : null;
+      var maxMs = (opts.maxMs != null && isFinite(Number(opts.maxMs))) ? Number(opts.maxMs) : null;
+      function durDetail() { return { units: units, minMs: minMs, maxMs: maxMs }; }
+      var m = /^(\d+)([smhd])$/i.exec(String(text == null ? '' : text).trim());
+      if (!m || units.indexOf(m[2].toLowerCase()) < 0) return userError('bad-duration', durDetail(), { oob: false });
+      var ms = Number(m[1]) * DURATION_UNITS[m[2].toLowerCase()];
+      if (!(ms > 0)) return userError('bad-duration', durDetail(), { oob: false });
+      if ((minMs != null && ms < minMs) || (maxMs != null && ms > maxMs)) return userError('bad-duration', durDetail(), { oob: true });
+      return { ok: true, ms: ms, oob: false };
+    }
     function durToMs(n, u) {
       n = parseInt(n, 10); u = String(u).toLowerCase();
-      var mult = u === 's' ? 1000 : u === 'm' ? 60000 : u === 'h' ? 3600000 : 86400000;
-      return n * mult;
+      return n * (DURATION_UNITS[u] || 86400000);
     }
     function fmtDur(ms) {
       if (ms >= 86400000) return Math.round(ms / 86400000) + 'd';
@@ -2614,6 +3963,126 @@
       t = t.replace(/<a?:\w+:\d+>/g, '').replace(/<[@#][!&]?\d+>/g, '').replace(/\s+/g, ' ').trim();
       var max = cfg.personaNoteMaxLen || 200;
       if (t.length > max) t = t.slice(0, max);
+      return t;
+    }
+    // ---- DM-4: per-user style note (user-owned tone guidance, no mod needed) -----------
+    // Flavor only, like the 📌 channel note: framed as a tone preference at render time,
+    // never orders. Stored on the user's own part; mods can clear (abuse path), never set.
+    var MYSTYLE_MAX = 200;
+    function cleanStyleNote(text) {
+      var t = scrubDiscordTokens(String(text || ''));
+      t = t.replace(/@everyone/gi, '@ everyone').replace(/@here/gi, '@ here');
+      t = t.replace(/\s+/g, ' ').trim();
+      if (t.length > MYSTYLE_MAX) t = t.slice(0, MYSTYLE_MAX);
+      return t;
+    }
+    // ---- DM-5: per-channel word watch → DM ping (carl highlight.py rotated, scoped) ----
+    // Anyone may watch words per channel; when a later non-command message contains one, each
+    // watcher gets ONE DM (10-min per-watcher cooldown, 5-DM/message cap). Guards mirror carl:
+    // skip bots, own messages, commands, startup batches. No per-user ignore lists (ours is
+    // opt-in personal — unwatch = remove/clear). Match is exact lowercase tokens (carl stems;
+    // documented simplification, no dependency). Delivery rides dmAcks → sendDmText fail-closed.
+    var WATCH_KEY = 'watch:' + cfg.channelId;
+    var WATCH_WORD_MIN = 2, WATCH_WORD_MAX = 50, WATCH_MAX_PER_USER = 10;
+    var WATCH_PING_MS = 600000, WATCH_PING_MAX_PER_MESSAGE = 5;
+    function cleanWatchWord(raw) {
+      var w = String(raw || '').trim().toLowerCase();
+      if (!w) return { ok: false, reason: 'name a word to watch (e.g. watch add movie-night)' };
+      if (/<@!?\d*>/.test(w) || /@everyone/i.test(w) || /@here/i.test(w)) return { ok: false, reason: 'that word would ping people — pick a plain word' };
+      if (/\s/.test(w)) return { ok: false, reason: 'one word only (no spaces)' };
+      if (w.length < WATCH_WORD_MIN) return { ok: false, reason: 'watch words need at least 2 characters' };
+      if (w.length > WATCH_WORD_MAX) return { ok: false, reason: 'watch words are 50 characters max' };
+      return { ok: true, word: w };
+    }
+    function cleanWatch(v) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+      if (v.byUser === undefined) return null;
+      var dropped = 0, byUser = {};
+      Object.keys(v.byUser || {}).forEach(function (uid) {
+        if (!isSnowflakeId(uid)) { dropped++; return; }
+        var ws = Array.isArray(v.byUser[uid]) ? v.byUser[uid] : [];
+        var clean = [];
+        ws.forEach(function (w) {
+          var c = cleanWatchWord(w);
+          if (c.ok && clean.indexOf(c.word) < 0 && clean.length < WATCH_MAX_PER_USER) clean.push(c.word);
+          else dropped++;
+        });
+        if (clean.length) byUser[String(uid)] = clean; else if (ws.length) dropped++;
+      });
+      return { rec: { byUser: byUser }, dropped: dropped };
+    }
+    function getWatch() {
+      return Promise.resolve(store.get(WATCH_KEY)).then(function (v) {
+        if (v == null) return { byUser: {} };
+        var c = cleanWatch(v);
+        if (c) { if (c.dropped) log('[chloe.store] watch: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies')); return c.rec; }
+        return quarantineStore(WATCH_KEY, v, 'bad root shape').then(function () { return { byUser: {} }; });
+      }, function (e) { log('[chloe.store] watch read failed, using fresh (' + ((e && e.message) || e) + ')'); return { byUser: {} }; });
+    }
+    function setWatch(rec) { return Promise.resolve(store.set(WATCH_KEY, rec)).then(function () { return rec; }); }
+    function matchWatchWords(text, words) {
+      var t = String(text || '').toLowerCase().replace(/https?:\/\/[^\s]*/g, ' ');
+      var toks = {}, parts = t.split(/\s+/), i, j;
+      for (i = 0; i < parts.length; i++) {
+        var tok = parts[i].replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
+        if (tok) toks[tok] = true;
+      }
+      words = words || [];
+      for (j = 0; j < words.length; j++) if (toks[words[j]]) return words[j];
+      return null;
+    }
+    // T3 non-command lane: queue DM pings for watchers of words in this message. Chained on
+    // afkChain (before automod) so dmAcks pushes land before the dmJob flush. Fail-open: any
+    // load failure => no pings, chat continues.
+    function queueWatchPings(m, isStartupBatch, dmAcks) {
+      if (isStartupBatch) return Promise.resolve(null);
+      if (!m || !m.author || m.author.bot) return Promise.resolve(null);
+      if (looksLikeCommand(m.content)) return Promise.resolve(null);
+      var now = clock.now(), authorId = String(m.author.id), authorName = m.author.username || 'someone';
+      var text = String(m.content || '');
+      if (!text.trim()) return Promise.resolve(null);
+      return getWatch().then(function (rec) {
+        var uids = Object.keys(rec.byUser || {}).filter(function (u) { return u !== authorId; });
+        if (!uids.length) return null;
+        var jobs = [], sent = 0;
+        uids.forEach(function (uid) {
+          var hit = matchWatchWords(text, rec.byUser[uid] || []);
+          if (!hit) return;
+          jobs.push(Promise.resolve(userStore().get(partKey(uid))).then(function (p) {
+            var last = (p && p.lastWatchPingAt) || 0;
+            if (now - last < WATCH_PING_MS) return;
+            if (sent >= WATCH_PING_MAX_PER_MESSAGE) return;
+            sent++;
+            var np = p || {}; np.lastWatchPingAt = now;
+            return Promise.resolve(userStore().set(partKey(uid), np)).then(function () {
+              dmAcks.push({ to: uid, text: 'in <#' + cfg.channelId + '>, ' + authorName + ' mentioned your watchword "' + hit + '": ' + text.slice(0, 200) });
+            });
+          }));
+        });
+        return Promise.all(jobs.map(function (p) { return p.then(function () {}, function () {}); })).then(function () { return null; });
+      }, function () { return null; });
+    }
+    // ---- DM-6: per-user personal snippets (carl tags.py rotated, scoped DOWN) ----
+    // Anyone may keep ≤20 named snippets for their OWN use; only they can ever trigger them
+    // (no cross-user reads — G13 holds; stricter than carl, where anyone can fire any tag).
+    // Static text only: no c{} command execution, no $vars (TagScript declined — abuse surface).
+    // Stored on the user's own part (mystyle precedent): no cfg, no touched fan-out, no wiring
+    // change (u: keys already backup-carried). Names lowercase [a-z0-9-_], 1..30.
+    var MYTAG_NAME_MAX = 30, MYTAG_TEXT_MAX = 500, MYTAG_MAX_PER_USER = 20;
+    var MYTAG_NAME_RE = /^[a-z0-9][a-z0-9-_]*$/;
+    function cleanMyTagName(raw) {
+      var n = String(raw || '').trim().toLowerCase();
+      if (!n) return { ok: false, reason: 'name your snippet (e.g. mytag add intro <text>)' };
+      if (/\s/.test(n)) return { ok: false, reason: 'one word for the name (no spaces)' };
+      if (n.length > MYTAG_NAME_MAX) return { ok: false, reason: 'names are 30 characters max' };
+      if (!MYTAG_NAME_RE.test(n)) return { ok: false, reason: 'names are lowercase letters, numbers, - and _ only' };
+      return { ok: true, name: n };
+    }
+    function cleanMyTagText(text) {
+      var t = scrubDiscordTokens(String(text || ''));
+      t = t.replace(/@everyone/gi, '@ everyone').replace(/@here/gi, '@ here');
+      t = t.replace(/\s+/g, ' ').trim();
+      if (t.length > MYTAG_TEXT_MAX) t = t.slice(0, MYTAG_TEXT_MAX);
       return t;
     }
     // Sweep recent messages (REST gives reaction COUNTS inline; WHO reacted needs a second fetch)
@@ -2781,6 +4250,7 @@
       }
       if (task === 'fetch') {
         if (typeof cfg.fetch !== 'function') return Promise.resolve({ ack: 'page reading is not available right now' });
+        try { noteEgress(a.url); } catch (eNE) {}   // R-B observe: exact host recorded, fail-open
         return Promise.resolve(cfg.fetch(a.url)).then(function (res) {
           if (!res || !res.ok) return { ack: 'could not read that page (' + ((res && res.reason) || 'n/a') + ')' };
           return { ack: 'I read the page. It says:\n' + String(res.value).slice(0, 1500) };
@@ -3020,7 +4490,7 @@
               var v = String((c && c.verb) || '').toLowerCase().trim();
               var qa = (c.args && typeof c.args === 'object') ? c.args : {};
               var label = '', run = null;
-              if (v === 'fetch') { var fu = String(qa.url != null ? qa.url : '').trim(); label = fu.slice(0, 200); if (fu && typeof cfg.fetch === 'function') run = function () { return Promise.resolve(cfg.fetch(fu)); }; }
+              if (v === 'fetch') { var fu = String(qa.url != null ? qa.url : '').trim(); label = fu.slice(0, 200); if (fu && typeof cfg.fetch === 'function') run = function () { try { noteEgress(fu); } catch (eNE) {} return Promise.resolve(cfg.fetch(fu)); }; }
               else if (v === 'almanac') { var ak2 = String(qa.kind != null ? qa.kind : '').toLowerCase().trim(), aq2 = String(qa.query != null ? qa.query : '').trim(); label = ak2.slice(0, 40) + ': ' + aq2.slice(0, 160); if (ak2 && (aq2 || ak2 === 'onthisday' || ak2 === 'quote') && typeof cfg.almanac === 'function') run = function () { return Promise.resolve(cfg.almanac({ kind: ak2, query: aq2, extra: qa.extra })); }; }
               else if (v === 'catchup' || v === 'handoff' || v === 'recap' || v === 'summarize' || v === 'todo_list' || v === 'roster' || v === 'time' || v === 'roll' || v === 'find' || v === 'review' || v === 'calc') {
                 label = v + (qa.query ? ': ' + String(qa.query).slice(0, 120) : (qa.expr ? ': ' + String(qa.expr).slice(0, 120) : (qa.text ? ': ' + String(qa.text).slice(0, 120) : (qa.lines ? ' (' + qa.lines + ' lines)' : ''))));
@@ -3065,6 +4535,10 @@
     // A3: entries are hash-chained (ChloeModAudit) — tamper-evident, verified by `mod.verifyLog`.
     function appendModLog(entry) {
       if (!cfg.keepActionLog) return Promise.resolve(false);
+      try {
+        var __cat = modlogCatFor(entry && entry.action);
+        if (__cat && modlogCatsState()[__cat] === false) return Promise.resolve(false);
+      } catch (eGate) {}
       return Promise.resolve(store.get('modlog')).then(function (log) {
         log = log || [];
         if (typeof ChloeModAudit !== 'undefined' && ChloeModAudit.appendChained) {
@@ -3086,6 +4560,89 @@
         }
         return ChloeModAudit.verifyChain(l);
       });
+    }
+    // ---- P9: audit-log attribution (carbot automod audit read-back rotated) ----
+    // Discord UI actions by OTHER mods/humans (kicks/bans/deletes) never pass
+    // through our verbs, so our modlog would otherwise never name the actor.
+    // Wiring polls the guild audit log on a slow cadence and routes unseen
+    // entries here; we resolve best-effort names and append `audit` lines
+    // ("X was kicked by Y (reason: Z)"). Our own actions (actor = bot) are
+    // skipped — those were already logged with the actor. Message EDITS are
+    // deliberately out of scope: Discord does not audit-log them at all.
+    // Pure line renderer (shared by the batcher + harness).
+    function auditLine(it, tn, an) {
+      var reason = (it.reason && String(it.reason).trim()) ? ' (reason: ' + String(it.reason).trim().slice(0, 160) + ')' : ' (no reason given)';
+      if (it.action === 20) return tn + ' was kicked by ' + an + reason;
+      if (it.action === 22) return tn + ' was banned by ' + an + reason;
+      if (it.action === 23) return tn + ' was unbanned by ' + an + reason;
+      if (it.action === 72) return ((it.count > 1) ? (it.count + ' messages') : 'a message') + ' by ' + tn + ' deleted by ' + an + ' in <#' + it.channelId + '>' + reason;
+      if (it.action === 73) return ((it.count || 'a batch of') + ' messages') + ' by ' + tn + ' bulk-deleted by ' + an + ' in <#' + it.channelId + '>' + reason;
+      return null;
+    }
+    function auditNoteBatch(items) {
+      if (!Array.isArray(items) || !items.length) return Promise.resolve({ logged: 0 });
+      var chain = Promise.resolve(), logged = 0;
+      items.forEach(function (it) {
+        chain = chain.then(function () {
+          if (!it || !it.action) return;
+          if (cfg.botUserId && it.actorId && String(it.actorId) === String(cfg.botUserId)) return;   // ours — already logged
+          if (!it.targetId || !it.actorId) return;
+          return Promise.resolve(userStore().get(partKey(it.targetId))).then(function (tp) {
+            return Promise.resolve(userStore().get(partKey(it.actorId))).then(function (ap) {
+              var line = auditLine(it, it.targetName || (tp && tp.name) || String(it.targetId), it.actorName || (ap && ap.name) || String(it.actorId));
+              if (!line) return;
+              logged++;
+              return appendModLog({ at: clock.now(), byModId: it.actorId, action: 'audit', reason: line }).then(function () {
+                log('[chloe.audit] ' + line);
+              });
+            });
+          });
+        });
+      });
+      return chain.then(function () { return { logged: logged }; }, function () { return { logged: logged }; });
+    }
+    // ---- P11: per-category modlog toggles (wave-2 moderation) ----
+    // Six categories, all ON by default (fail-safe: absent/null/non-object
+    // state logs everything, exactly like the pre-P11 engine). The panel
+    // flips single categories via wiring `config.setModlogCats`; the gate in
+    // appendModLog drops only matching actions (fail-open for unmapped
+    // actions, so new verbs stay visible until mapped).
+    // NOTE (recognition coupling): recognizeUser treats a modlog target as
+    // known — turning `member` off also blinds modlog-based recognition for
+    // NEW actions (old partitions still recognize). Documented, not gated.
+    var MODLOG_CATS = ['member', 'config', 'reports', 'safety', 'audit', 'admin'];
+    function modlogCatsState() {
+      var cur = (cfg && cfg.modlogCats && typeof cfg.modlogCats === 'object' && !Array.isArray(cfg.modlogCats)) ? cfg.modlogCats : null;
+      var out = {};
+      MODLOG_CATS.forEach(function (c) { out[c] = !cur || cur[c] !== false; });
+      return out;
+    }
+    function setModlogCats(patch) {
+      if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return { ok: false, reason: 'patch must be an object of category booleans' };
+      var keys = Object.keys(patch);
+      if (!keys.length) return { ok: false, reason: 'empty patch' };
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (MODLOG_CATS.indexOf(k) < 0) return { ok: false, reason: 'unknown modlog category "' + k + '" (member, config, reports, safety, audit, admin)' };
+        if (typeof patch[k] !== 'boolean') return { ok: false, reason: 'modlog category "' + k + '" must be a boolean' };
+      }
+      var cur2 = (cfg.modlogCats && typeof cfg.modlogCats === 'object' && !Array.isArray(cfg.modlogCats)) ? cfg.modlogCats : {};
+      var next = {};
+      MODLOG_CATS.forEach(function (c) { next[c] = (c in cur2) ? !!cur2[c] : true; });
+      keys.forEach(function (kk) { next[kk] = !!patch[kk]; });
+      cfg.modlogCats = next;
+      return { ok: true, value: { modlogCats: next } };
+    }
+    function modlogCatFor(action) {
+      var a = String(action == null ? '' : action);
+      if (a === 'ignore' || a === 'unignore' || a === 'timeout' || a === 'untimeout' || a === 'softban' || a === 'unsoftban' || a === 'clear' || a === 'warn' || a === 'note' || a === 'permaban') return 'member';
+      if (a.indexOf('counting-') === 0) return 'config';
+      if (a.indexOf('automod-') === 0 || a.indexOf('linkallow') === 0 || a.indexOf('inviteblock') === 0 || a.indexOf('cmds-') === 0) return 'config';
+      if (a.indexOf('report') === 0) return 'reports';
+      if (a === 'sensitive-outbound' || a === 'store-quarantine' || a === 'abuse-hold' || a.indexOf('sensitive-') === 0 || a.indexOf('store-') === 0 || a.indexOf('abuse-') === 0) return 'safety';
+      if (a === 'audit') return 'audit';
+      if (a === 'undo' || a === 'elevate' || a === 'demote') return 'admin';
+      return null;
     }
 
     // ---- T5 lifecycle / departure / backfill ---------------------------------------------
@@ -3241,11 +4798,11 @@
     // aliases[] is supported (emoji/short forms) though none are defined yet — see roadmap #10.
     var COMMANDS = [
       { verb: 'ignore',    modOnly: true, needsTarget: true, action: 'ignore',  help: 'ignore @u' },
-      { verb: 'unignore',  modOnly: true, needsTarget: true, action: 'clear' },
+      { verb: 'unignore',  modOnly: true, needsTarget: true, action: 'clear',   help: 'unignore @u' },
       { verb: 'timeout',   modOnly: true, needsTarget: true, takesDuration: true, action: 'timeout', help: 'timeout @u 1h [reason]' },
-      { verb: 'untimeout', modOnly: true, needsTarget: true, action: 'clear' },
+      { verb: 'untimeout', modOnly: true, needsTarget: true, action: 'clear',   help: 'untimeout @u' },
       { verb: 'softban',   modOnly: true, needsTarget: true, action: 'softban', help: 'softban @u' },
-      { verb: 'unsoftban', modOnly: true, needsTarget: true, action: 'clear' },
+      { verb: 'unsoftban', modOnly: true, needsTarget: true, action: 'clear',   help: 'unsoftban @u' },
       { verb: 'clear',     modOnly: true, needsTarget: true, action: 'clear',   help: 'clear @u' },
       { verb: 'note',      modOnly: true, needsTarget: true, action: 'note',    help: 'note @u <text>' },
       { verb: 'warn',      modOnly: true, needsTarget: true, action: 'warn',    aliases: ['\u26a0\ufe0f'], help: 'warn @u [reason]' },
@@ -3259,12 +4816,196 @@
           return unblockUser({ id: c.targetId, name: c.targetName })
             .then(function (r) { return { ack: r.ok ? ('unblocked ' + (c.targetName || c.targetId) + ' \u2014 it can form memory of them again') : ((c.targetName || c.targetId) + ' was not on the blocklist') }; });
         } },
-      { verb: 'warns',     modOnly: true, needsTarget: true, help: 'warns @u', handler: function (modId, c) {
+      { verb: 'warns',     modOnly: true, needsTarget: true, help: 'warns @u (lookup) / warns clear @u (forgive all strikes)', handler: function (modId, c) {
           if (!c.targetId) return Promise.resolve({ ack: 'warns needs an @mention of the user' });
+          if (/^clear\b/i.test(String(c.rawArgs || '').trim() || String(c.reason || '').trim())) {
+            if (!isMod(modId)) return Promise.resolve({ ack: 'only mods can clear strikes' });
+            var tid = String(c.targetId);
+            return Promise.resolve(userStore().get(partKey(tid))).then(function (p) {
+              var n = (p && p.strikes) || 0;
+              if (!n) return { ack: (p && p.name ? p.name : tid) + ' has no strikes to clear' };
+              if (p) { p.strikes = 0; p.lastStrikeAt = null; }
+              return Promise.resolve(p ? userStore().set(partKey(tid), p) : true).then(function () {
+                return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: 'warns-clear', reason: tid + ' (' + n + ' strike' + (n === 1 ? '' : 's') + ' forgiven)' }).then(function () {
+                  return { ack: 'cleared ' + n + ' strike' + (n === 1 ? '' : 's') + ' for ' + ((p && p.name) || tid) + ' — starting fresh' };
+                });
+              });
+            });
+          }
           return Promise.resolve(userStore().get(partKey(c.targetId))).then(function (p) {
             if (!p) return { ack: 'I have no record of that user' };
             var n = p.strikes || 0;
             return { ack: (p.name || c.targetId) + ': ' + n + ' strike' + (n === 1 ? '' : 's') + (p.state && p.state !== 'active' ? ' \u2014 currently ' + p.state : '') };
+          });
+        } },
+      { verb: 'automod',   modOnly: true, help: 'automod list  /  automod add <type> | <pattern> | [action] | [reason]  /  automod del <n>  /  automod allow|unallow <domain>  /  automod test <text>', handler: function (modId, c) {
+          var pfx = cfg.commandPrefix || '!chloe';
+          var aargs = String((c && c.rawArgs) || '').trim();
+          var am = aargs.match(/^(list|add|del|delete|remove|allow|unallow|allowlist|test)\b\s*([\s\S]*)$/i);
+          if (!am) return Promise.resolve({ ack: 'usage: ' + pfx + ' automod list  /  automod add <type> | <pattern> | [action] | [reason]  /  automod del <n>  /  automod allow|unallow <domain>  /  automod test <text>' });
+          var aop = am[1].toLowerCase(), arest = (am[2] || '').trim();
+          if (aop === 'list') {
+            var rules = Array.isArray(cfg.autoModRules) ? cfg.autoModRules : [];
+            var allow = Array.isArray(cfg.linkAllow) ? cfg.linkAllow : [];
+            var body = rules.length
+              ? ('automod rules (' + rules.length + '):\n' + rules.map(function (r, i) { return (i + 1) + '. [' + (r.type || 'text') + '/' + (r.action || 'ignore') + '] ' + String(r.pattern || ''); }).join('\n'))
+              : ('no automod rules — add one with ' + pfx + ' automod add <type> | <pattern> | [action] | [reason] (types: text, regex, confusables, link, domain, sensitive, length, caps, mentions, emotes, repeat; param types take key=value, e.g. caps maxAbs=15 pct=70; sensitive takes a word list, e.g. sensitive spam, scam)');
+            body += '\nlink allow-list (' + allow.length + '): ' + (allow.length ? allow.slice(0, 20).join(', ') + (allow.length > 20 ? ' …' : '') : 'empty — ' + pfx + ' automod allow <domain>');
+            return Promise.resolve({ ack: clipLines(body, 1500) });
+          }
+          if (aop === 'allowlist') {
+            var al = Array.isArray(cfg.linkAllow) ? cfg.linkAllow : [];
+            return Promise.resolve({ ack: al.length ? ('link allow-list (' + al.length + '):\n' + clipLines(al.map(function (e, i) { return (i + 1) + '. ' + String(e); }).join('\n'), 1400)) : 'link allow-list is empty — ' + pfx + ' automod allow <domain> (exempts that domain from domain rules)' });
+          }
+          if (aop === 'test') {
+            if (!arest) return Promise.resolve({ ack: 'usage: ' + pfx + ' automod test <text> (dry run — names the first matching rule, changes nothing)' });
+            var hit = null;
+            try { hit = matchAutoMod(arest); } catch (eT) { return Promise.resolve({ ack: 'test hit a snag — try again in a moment' }); }
+            if (!hit) return Promise.resolve({ ack: 'clean — no automod rule matches that text' });
+            var rules = Array.isArray(cfg.autoModRules) ? cfg.autoModRules : [];
+            var hix = rules.indexOf(hit) + 1;
+            return Promise.resolve({ ack: 'rule #' + (hix || '?') + ' [' + (hit.type || 'text') + '/' + (hit.action || 'ignore') + '] ' + String(hit.pattern || '').slice(0, 80) + ' would fire (dry run — nothing changed)' });
+          }
+          if (aop === 'allow' || aop === 'unallow') {
+            if (!arest) return Promise.resolve({ ack: 'usage: ' + pfx + ' automod ' + aop + ' <domain> (e.g. example.com or example.com/path)' });
+            return (aop === 'allow' ? addLinkAllow(arest, modId) : dropLinkAllow(arest, modId)).then(function (r) {
+              if (!r.ok) return { ack: r.reason };
+              var res = { ack: (aop === 'allow' ? 'link-allowed ' : 'link-unallowed ') + String(aop === 'allow' ? r.entry : r.removed).slice(0, 80) + ' (' + r.count + ' on the list)' };
+              res.linkAllowTouched = true; res.linkAllow = cfg.linkAllow.slice();
+              return res;
+            });
+          }
+          if (aop === 'del' || aop === 'delete' || aop === 'remove') {
+            return dropAutoModRule(arest, modId).then(function (r) {
+              if (!r.ok) return { ack: r.reason };
+              var res = { ack: 'dropped rule #' + arest + ' [' + r.removed.type + '/' + r.removed.action + '] ' + String(r.removed.pattern).slice(0, 80) + ' (' + r.count + ' left)' };
+              res.autoModRulesTouched = true; res.autoModRules = cfg.autoModRules.slice();
+              return res;
+            });
+          }
+          var parts = splitPipe(arest, 4);
+          if (parts.length < 2 || !parts[0] || !parts[1]) return Promise.resolve({ ack: 'usage: ' + pfx + ' automod add <type> | <pattern> | [action: ignore, warn, timeout, softban] | [reason]' });
+          return addAutoModRule(parts[0], parts[1], parts[2] || 'ignore', parts.slice(3).join(' | '), modId).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            var res = { ack: 'rule #' + r.index + ' live [' + r.rule.type + '/' + r.rule.action + '] ' + String(r.rule.pattern).slice(0, 80) + (r.rule.reason ? ' — ' + String(r.rule.reason).slice(0, 80) : '') };
+            res.autoModRulesTouched = true; res.autoModRules = cfg.autoModRules.slice();
+            return res;
+          });
+        } },
+      { verb: 'inviteblock', modOnly: true, help: 'inviteblock  /  inviteblock on|off  /  inviteblock bypass|unbypass @u', handler: function (modId, c) {
+          var pfx = cfg.commandPrefix || '!chloe';
+          var iargs = String((c && c.rawArgs) || '').trim();
+          var im = iargs.match(/^(on|off|enable|disable|bypass|unbypass)\b\s*([\s\S]*)$/i);
+          function inviteStatusAck() {
+            var st = inviteBlockState(), n = st.bypass.length;
+            return 'invite blocking is ' + (st.on ? 'ON' : 'OFF') + ' — discord.gg + discord.com/invite links warn on sight' +
+              (st.on ? '' : ' (enable with ' + pfx + ' inviteblock on)') +
+              (n ? ' (' + n + ' bypassed: ' + st.bypass.slice(0, 10).join(', ') + (n > 10 ? ' …' : '') + ')' : ' (nobody bypassed)') +
+              ' — ' + pfx + ' inviteblock bypass @u exempts someone';
+          }
+          function inviteTouchedRes(ack) {
+            var st = inviteBlockState();
+            var res = { ack: ack };
+            res.inviteBlockTouched = true; res.inviteBlock = { on: st.on, bypass: st.bypass.slice() };
+            return res;
+          }
+          if (!im) return Promise.resolve({ ack: inviteStatusAck() });
+          var iop = im[1].toLowerCase();
+          if (iop === 'on' || iop === 'enable') {
+            return setInviteBlock(true, modId).then(function () { return inviteTouchedRes('invite blocking ON — discord.gg + discord.com/invite links warn on sight'); });
+          }
+          if (iop === 'off' || iop === 'disable') {
+            return setInviteBlock(false, modId).then(function () { return inviteTouchedRes('invite blocking OFF — invites pass freely'); });
+          }
+          var tid = String((c && c.targetId) || '').trim();
+          if (!tid) return Promise.resolve({ ack: 'usage: ' + pfx + ' inviteblock ' + iop + ' @u (mention the user)' });
+          return (iop === 'bypass' ? addInviteBypass(tid, modId) : dropInviteBypass(tid, modId)).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return inviteTouchedRes((iop === 'bypass' ? 'bypassed ' : 'un-bypassed ') + (c.targetName || tid) + ' for invite blocking (' + r.count + ' bypassed)');
+          });
+        } },
+      { verb: 'cmds', modOnly: true, help: 'cmds show [verb] / cmds off|on <verb> / cmds ban|unban <verb> <@user|#channel> / cmds restrict|unrestrict <verb> [#channel] / cmds stall|discard <verb>', handler: function (modId, c) {
+          var pfx = cfg.commandPrefix || '!chloe';
+          var aargs = String((c && c.rawArgs) || '').trim();
+          var m = aargs.match(/^(show|off|on|ban|unban|restrict|unrestrict|stall|discard)\b\s*([\s\S]*)$/i);
+          function touchedRes(ack) { var res = { ack: ack }; res.cmdMatrixTouched = true; res.cmdMatrix = cmdMatrixState(); return res; }
+          function cooldownTouchedRes(ack) { var res = { ack: ack }; res.cmdCooldownModeTouched = true; res.cmdCooldownMode = cmdCooldownState(); return res; }
+          function lineFor(v) {
+            var e = cmdEntryFor(v);
+            var bits = [];
+            if (e.off) bits.push('OFF');
+            if (e.channels.length) bits.push(e.channels.length + ' channel(s)');
+            if (e.users.length) bits.push(e.users.length + ' user(s)');
+            if (e.restrict) bits.push('-> <#' + e.restrict + '>');
+            if (cmdCooldownState()[v] === 'stall') bits.push('stalls on cooldown');
+            return v + ': ' + (bits.length ? bits.join(', ') : 'open');
+          }
+          function fullDump() {
+            var st = cmdMatrixState(), modes = cmdCooldownState();
+            var keys = Object.keys(st).filter(function (v) { var e = st[v]; return e.off || e.channels.length || e.users.length || e.restrict; });
+            Object.keys(modes).forEach(function (v) { if (modes[v] === 'stall' && keys.indexOf(v) < 0) keys.push(v); });
+            if (!keys.length) return 'no command gates -- every command is open everywhere (' + pfx + ' cmds off <verb> to start)';
+            return 'command gates:\n' + keys.map(lineFor).join('\n');
+          }
+          if (!m) return Promise.resolve({ ack: clipLines(fullDump(), 1500) });
+          var op = m[1].toLowerCase(), rest = (m[2] || '').trim();
+          if (op === 'show') {
+            if (!rest) return Promise.resolve({ ack: clipLines(fullDump(), 1500) });
+            var sv = rest.split(/\s+/)[0].toLowerCase();
+            if (!resolveVerb(sv)) return Promise.resolve({ ack: 'unknown command "' + sv + '" -- try ' + pfx + ' help' });
+            return Promise.resolve({ ack: lineFor(sv) });
+          }
+          var vm = rest.match(/^(\S+)\s*([\s\S]*)$/);
+          if (!vm) return Promise.resolve({ ack: 'usage: ' + pfx + ' cmds ' + op + ' <verb>' + ((op === 'ban' || op === 'restrict') ? ' <@user|#channel>' : '') });
+          var vv = vm[1].toLowerCase(), vrest = (vm[2] || '').trim();
+          if (op === 'off' || op === 'on') {
+            return cmdSetOff(vv, op === 'off', modId).then(function (r) {
+              if (!r.ok) return { ack: r.reason };
+              return touchedRes(vv + (op === 'off' ? ' is now OFF everywhere (mods included)' : ' is back ON'));
+            });
+          }
+          if (op === 'stall' || op === 'discard') {
+            return setCmdCooldownMode(vv, op === 'stall', modId).then(function (r) {
+              if (!r.ok) return { ack: r.reason };
+              return cooldownTouchedRes(r.text);
+            });
+          }
+          if (op === 'restrict' || op === 'unrestrict') {
+            if (op === 'unrestrict') {
+              return cmdSetRestrict(vv, null, modId).then(function (r) {
+                if (!r.ok) return { ack: r.reason };
+                return touchedRes(vv + ' is no longer restricted to a channel');
+              });
+            }
+            var chm = vrest.match(/<#(\d+)>/);
+            if (!chm) return Promise.resolve({ ack: 'usage: ' + pfx + ' cmds restrict <verb> <#channel>' });
+            return cmdSetRestrict(vv, chm[1], modId).then(function (r) {
+              if (!r.ok) return { ack: r.reason };
+              return touchedRes(vv + ' now lives in <#' + chm[1] + '> -- used elsewhere it answers with a redirect');
+            });
+          }
+          var um = vrest.match(/<@!?(\d+)>/);
+          var cm = vrest.match(/<#(\d+)>/);
+          if (op === 'ban') {
+            if (um) {
+              return cmdBanId(vv, um[1], 'user', modId).then(function (r) {
+                if (!r.ok) return { ack: r.reason };
+                return touchedRes(vv + ' is now off for <@' + um[1] + '>');
+              });
+            }
+            if (cm) {
+              return cmdBanId(vv, cm[1], 'channel', modId).then(function (r) {
+                if (!r.ok) return { ack: r.reason };
+                return touchedRes(vv + ' is now off in <#' + cm[1] + '>');
+              });
+            }
+            return Promise.resolve({ ack: 'usage: ' + pfx + ' cmds ban <verb> <@user> (or <#channel>)' });
+          }
+          var idm = um ? um[1] : (cm ? cm[1] : ((vrest.match(/(\d{8,32})/) || [])[1] || null));
+          if (!idm) return Promise.resolve({ ack: 'usage: ' + pfx + ' cmds unban <verb> <@user|#channel|id>' });
+          return cmdUnbanId(vv, idm, modId).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return touchedRes('gate lifted: ' + vv + ' is open for ' + idm + ' again');
           });
         } },
       { verb: 'persona',   modOnly: true, help: 'persona [clear]', handler: function (modId, c) {
@@ -3301,7 +5042,7 @@
             });
           });
         } },
-      { verb: 'skill',     modOnly: true, help: 'skill add <name> | <triggers> | <text>  /  skill show <name>  /  skill drop <name>  /  skill audit', handler: function (modId, c) {
+      { verb: 'skill',     modOnly: true, help: 'skill add <name> | <triggers> | <text> (or skill add --- <frontmatter doc>)  /  skill show|raw <name>  /  skill drop <name>  /  skill audit', handler: function (modId, c) {
           var sargs = String((c && c.rawArgs) || '').trim();
           if (/^audit\b/i.test(sargs)) {
             return getSkills().then(function (slist) {
@@ -3310,9 +5051,17 @@
               return { ack: 'skill audit (' + rep.warns + ' warn, ' + rep.notes + ' note):\n' + clipLines(rep.findings.map(function (f) { return (f.level === 'warn' ? 'WARN ' : 'note ') + f.msg; }).join('\n'), 1500) };
             });
           }
-          var sm = sargs.match(/^(add|show|drop|remove|delete)\s+([\s\S]+)$/i);
-          if (!sm) return Promise.resolve({ ack: 'usage: ' + (cfg.commandPrefix || '!chloe') + ' skill add <name> | <trigger words> | <text>  (or skill show|drop|audit <name>)' });
+          var sm = sargs.match(/^(add|show|raw|drop|remove|delete)\s+([\s\S]+)$/i);
+          if (!sm) return Promise.resolve({ ack: 'usage: ' + (cfg.commandPrefix || '!chloe') + ' skill add <name> | <trigger words> | <text>  (or skill show|raw|drop|audit <name>)' });
           var sop = sm[1].toLowerCase(), srest = sm[2].trim();
+          if (sop === 'raw') {
+            return getSkills().then(function (slist) {
+              var shit = matchSkillRef(slist, srest);
+              if (!shit) return { ack: 'no skill named "' + srest.slice(0, 40) + '"' };
+              var full = String(skillBody(shit.text));
+              return { ack: '[' + shit.name + '] raw (' + full.length + ' chars)' + (full.length > 2000 ? ' — showing first 2000' : '') + ':\n' + full.slice(0, 2000) };
+            });
+          }
           if (sop === 'show') {
             return getSkills().then(function (slist) {
               var shit = matchSkillRef(slist, srest);
@@ -3326,11 +5075,19 @@
             return dropSkill(srest).then(function (n) { return { ack: n ? ('dropped "' + srest.slice(0, 40) + '"') : 'no skill named "' + srest.slice(0, 40) + '"' }; });
           }
           var sparts = srest.split('|');
+          if (/^---/.test(srest)) {   // P17: frontmatter doc form — metadata rides the doc, not the pipes
+            var fmdoc = parseSkillFrontmatter(srest);
+            if (!fmdoc.ok) return Promise.resolve({ ack: fmdoc.reason });
+            var fmtext = (fmdoc.scope ? ('scope: ' + fmdoc.scope + '\n') : '') + fmdoc.body;
+            return addSkill(fmdoc.name, fmdoc.triggers.join(','), fmtext, (c && c.authorName) || '').then(function (r) {
+              return { ack: r.ok ? ('saved "' + r.value.name + '" - I will use it when people talk about ' + (r.value.triggers || []).slice(0, 5).join(', ')) : r.reason };
+            });
+          }
           var head = splitPipe(sparts.slice(0, 2).join('|'), 3);
           var tailSegs = sparts.slice(2).map(function (s) { return s.trim(); });
           if (head.length < 2 || !head[0] || !head[1] || !tailSegs.length || !tailSegs[0]) return Promise.resolve({ ack: 'usage: skill add <name> | <trigger words, comma-separated> | <the knowledge itself>' });
           return addSkill(head[0], head[1], tailSegs.join(' | '), (c && c.authorName) || '').then(function (r) {
-            return { ack: r.ok ? ((r.updated ? 'updated' : 'saved') + ' "' + r.value.name + '" - I will use it when people talk about ' + (r.value.triggers || []).slice(0, 5).join(', ')) : r.reason };
+            return { ack: r.ok ? ('saved "' + r.value.name + '" - I will use it when people talk about ' + (r.value.triggers || []).slice(0, 5).join(', ')) : r.reason };
           });
         } },
       { verb: 'skills',    modOnly: false, help: 'skills [run <name> [input] | search <words> | info <name>]  (server knowledge + runnable task/review skills)', handler: function (uid, c) {
@@ -3397,6 +5154,340 @@
         if (typeof ChloeWordle === 'undefined') return Promise.resolve({ ack: 'wordle needs the latest engine — reload the panel (it upgrades automatically) and Stop+Start the bot' });
         var wio = { get: function (k) { return store.get(k); }, set: function (k, v) { return store.set(k, v); } };
         return ChloeWordle.handleWordle({ uid: String(uid), name: (c && c.authorName) || '', isMod: isMod(uid), prefix: cfg.commandPrefix || '!chloe', now: clock.now(), io: wio, channelId: cfg.channelId }, String((c && c.rawArgs) || '').trim());
+      } },
+      { verb: 'counting',  modOnly: false, help: 'counting (status) - counting on|off - counting base 2|8|10|16|36 - counting reset', handler: function (uid, c) {
+        var pfx = cfg.commandPrefix || '!chloe';
+        var aargs = String((c && c.rawArgs) || '').trim();
+        var low = aargs.toLowerCase();
+        function countingTouchedRes(ack) { var res = { ack: ack }; res.countingTouched = true; res.counting = countingState(); return res; }
+        if (!low || /^(status|stats|show)$/i.test(low)) {
+          return getCounting().then(function (rec) { return { ack: countingAckStatus(rec) + (low ? '' : '\n' + pfx + ' counting on|off - ' + pfx + ' counting base ' + COUNT_BASES.join('|') + ' - ' + pfx + ' counting reset') }; });
+        }
+        var bm = low.match(/^base\s+(\S+)\s*$/i);
+        if (bm) {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can change the counting base (currently ' + countingState().base + ')' });
+          return setCountingBase(bm[1], uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return countingTouchedRes('counting base ' + r.value.base + ' -- numbers now parse as base-' + r.value.base);
+          });
+        }
+        if (/^(on|enable|start)$/i.test(low)) {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can turn counting on (currently ' + (countingOn() ? 'on' : 'off') + ')' });
+          return setCountingOn(true, uid).then(function () { return countingTouchedRes('counting ON -- reply with ' + formatCounting(1, countingState().base) + ' to start'); });
+        }
+        if (/^(off|disable|stop)$/i.test(low)) {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can turn counting off (currently ' + (countingOn() ? 'on' : 'off') + ')' });
+          return setCountingOn(false, uid).then(function () { return countingTouchedRes('counting OFF -- numbers are just chat again'); });
+        }
+        if (/^reset$/i.test(low)) {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can reset the count' });
+          return resetCounting(uid).then(function () { return countingTouchedRes('count reset -- fresh from ' + formatCounting(1, countingState().base)); });
+        }
+        return getCounting().then(function (rec) { return { ack: countingAckStatus(rec) + '\nusage: ' + pfx + ' counting [on|off|base <n>|reset]' }; });
+      } },
+      { verb: 'giveaway',  modOnly: false, help: 'giveaway (status) - giveaway <10s..30d> <prize> - giveaway enter - giveaway draw [n] - giveaway reroll [n] - giveaway end|cancel', handler: function (uid, c) {
+        var pfx = cfg.commandPrefix || '!chloe';
+        var aargs = String((c && c.rawArgs) || '').trim();
+        if (!aargs || /^(status|stats|show)$/i.test(aargs)) {
+          return sweepGiveaway(clock.now(), Math.random).then(function () {
+            return getGiveaway().then(function (rec) { return { ack: giveawayStatusAck(rec) }; });
+          });
+        }
+        if (/^(enter|join)$/i.test(aargs)) {
+          return enterGiveaway(uid, c && c.authorName).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return getGiveaway().then(function (rec) { return { ack: 'you are in (' + rec.active.prize + ', #' + r.value.count + ' entrant' + (r.value.count === 1 ? '' : 's') + ')' }; });
+          });
+        }
+        var de0 = aargs.match(/^(draw|end|finish)$/i);
+        if (de0) {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can end the giveaway' });
+          return closeGiveaway(uid, 'ended early', Math.random, undefined).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'GIVEAWAY over: ' + r.record.prize + ' → ' + (r.winners.length ? r.winners.map(function (w) { return '<@' + w.id + '>'; }).join(', ') + ' won! 🎉' : 'no entrants — prize unclaimed') };
+          });
+        }
+        var dm = aargs.match(/^(\S+)\s+([\s\S]+)$/);
+        if (dm && /^(draw|end|finish)$/i.test(dm[1])) {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can end the giveaway' });
+          var dn = parseInt(dm[2], 10);
+          return closeGiveaway(uid, 'ended early', Math.random, isFinite(dn) && dn > 0 ? dn : undefined).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'GIVEAWAY over: ' + r.record.prize + ' → ' + (r.winners.length ? r.winners.map(function (w) { return '<@' + w.id + '>'; }).join(', ') + ' won! 🎉' : 'no entrants — prize unclaimed') };
+          });
+        }
+        if (/^(reroll|redraw)$/i.test(aargs.split(/\s+/)[0])) {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can reroll' });
+          var rn = parseInt(aargs.split(/\s+/)[1], 10);
+          return rerollGiveaway(isFinite(rn) && rn > 0 ? rn : 1, uid, Math.random).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'rerolled → ' + r.winners.map(function (w) { return '<@' + w.id + '>'; }).join(', ') + ' won! 🎉' };
+          });
+        }
+        if (/^(cancel|stop)$/i.test(aargs)) {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can cancel the giveaway' });
+          return cancelGiveaway(uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'giveaway cancelled -- no winners drawn' };
+          });
+        }
+        if (dm) {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can start a giveaway (' + pfx + ' giveaway enter to join one)' });
+          return createGiveaway(dm[1], dm[2], uid, c && c.authorName).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'GIVEAWAY started: ' + r.value.active.prize + ' -- ends in ' + dm[1] + ' (' + pfx + ' giveaway enter to join)' };
+          });
+        }
+        return getGiveaway().then(function (rec) { return { ack: giveawayStatusAck(rec) + '\nusage: ' + pfx + ' giveaway <10s..30d> <prize> - ' + pfx + ' giveaway enter - ' + pfx + ' giveaway draw|end|cancel' }; });
+      } },
+      { verb: 'quip',  modOnly: false, help: 'quip (status) - quip start [prompt] - quip answer <text> - quip ai - quip vote - quip close', handler: function (uid, c) {
+        var pfx = cfg.commandPrefix || '!chloe';
+        var aargs = String((c && c.rawArgs) || '').trim();
+        if (!aargs || /^(status|stats|show)$/i.test(aargs)) {
+          return sweepQuip(clock.now()).then(function () {
+            return getQuip().then(function (rec) { return { ack: quipStatusAck(rec) }; });
+          });
+        }
+        var qm = aargs.match(/^(start|answer|ai|vote|close)\b\s*([\s\S]*)$/i);
+        if (!qm) return getQuip().then(function (rec) { return { ack: quipStatusAck(rec) + '\nusage: ' + pfx + ' quip start [prompt] - ' + pfx + ' quip answer <text> - ' + pfx + ' quip ai - ' + pfx + ' quip vote - ' + pfx + ' quip close' }; });
+        var sub = qm[1].toLowerCase(), rest = (qm[2] || '').trim();
+        if (sub === 'answer') {
+          return quipAnswer(uid, c && c.authorName, rest).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'locked in (' + r.value.count + ' answer' + (r.value.count === 1 ? '' : 's') + '): \u201c' + rest.slice(0, 80) + '\u201d' };
+          });
+        }
+        if (sub === 'start') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can start a quip (' + pfx + ' quip to see the game)' });
+          return quipStart(rest || null, uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'QUIP ' + r.value.active.id + ': \u201c' + r.value.active.prompt + '\u201d -- answer with ' + pfx + ' quip answer <text>' };
+          });
+        }
+        if (sub === 'ai') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can add Chloe to the quip' });
+          return quipAi(uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'Chloe is in (' + r.value.count + ' answers)' };
+          });
+        }
+        if (sub === 'vote') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can open voting' });
+          return quipVote(uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: null };
+          });
+        }
+        if (sub === 'close') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can close the vote' });
+          return quipClose(uid, 'closed').then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: null, embed: r.embed };
+          });
+        }
+        return getQuip().then(function (rec) { return { ack: quipStatusAck(rec) }; });
+      } },
+      { verb: 'blather',  modOnly: false, help: 'blather (status) - blather start [@user|chloe] - blather describe <clue> - blather guess <n|phrase> - blather ai - blather cancel|close', handler: function (uid, c) {
+        var pfx = cfg.commandPrefix || '!chloe';
+        var aargs = String((c && c.rawArgs) || '').trim();
+        if (!aargs || /^(status|stats|show)$/i.test(aargs)) {
+          return sweepBlather(clock.now()).then(function () {
+            return getBlather().then(function (rec) { return { ack: blatherStatusAck(rec) }; });
+          });
+        }
+        var bm = aargs.match(/^(start|describe|guess|ai|cancel|close)\b\s*([\s\S]*)$/i);
+        if (!bm) return getBlather().then(function (rec) { return { ack: blatherStatusAck(rec) + '\nusage: ' + pfx + ' blather start [@user|chloe] - ' + pfx + ' blather describe <clue> - ' + pfx + ' blather guess <n|phrase> - ' + pfx + ' blather ai|cancel|close' }; });
+        var bsub = bm[1].toLowerCase(), brest = (bm[2] || '').trim();
+        if (bsub === 'describe') {
+          return blatherDescribe(uid, c && c.authorName, brest).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: '\u201c' + r.value.rec.active.clue + '\u201d -- ' + blatherBoardText(r.value.rec.active) + '\n' + pfx + ' blather guess <n|phrase>' };
+          });
+        }
+        if (bsub === 'guess') {
+          return blatherGuess(uid, c && c.authorName, brest).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'locked in: \u201c' + r.value.pick + '\u201d (' + r.value.count + ' guess' + (r.value.count === 1 ? '' : 'es') + ')' };
+          });
+        }
+        if (bsub === 'start') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can start a blather (' + pfx + ' blather to see the game)' });
+          return blatherStart(brest || null, uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            if (r.value.dmTo) return { ack: r.value.ackText, dmTo: r.value.dmTo, dmBody: r.value.dmBody };
+            var a = r.value.rec.active;
+            return { ack: 'BLATHER ' + a.id + ': Chloe describes a secret ' + a.theme + ' phrase: \u201c' + a.clue + '\u201d\n' + blatherBoardText(a) + '\n' + pfx + ' blather guess <n|phrase>' };
+          });
+        }
+        if (bsub === 'ai') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can hand the mic to Chloe' });
+          return blatherAi(uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            var a2 = r.value.rec.active;
+            return { ack: 'Chloe takes over: \u201c' + a2.clue + '\u201d\n' + blatherBoardText(a2) + '\n' + pfx + ' blather guess <n|phrase>' };
+          });
+        }
+        if (bsub === 'cancel') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can cancel the blather' });
+          return blatherCancel(uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'blather cancelled -- no winner' };
+          });
+        }
+        if (bsub === 'close') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can close the blather' });
+          return blatherClose(uid, 'closed').then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'BLATHER over: ' + r.result };
+          });
+        }
+        return getBlather().then(function (rec) { return { ack: blatherStatusAck(rec) }; });
+      } },
+      { verb: 'airlock',  modOnly: false, help: 'airlock (status) - airlock join - airlock ai [n] - airlock start - airlock clue <word> - airlock vote [@user] - airlock steal <word> - airlock scores - airlock cancel|close', handler: function (uid, c) {
+        var pfx = cfg.commandPrefix || '!chloe';
+        var aargs = String((c && c.rawArgs) || '').trim();
+        if (!aargs || /^(status|stats|show)$/i.test(aargs)) {
+          return sweepAirlock(clock.now()).then(function () {
+            return getAirlock().then(function (rec) { return { ack: airlockStatusAck(rec) }; });
+          });
+        }
+        var am = aargs.match(/^(join|ai|start|clue|vote|steal|scores|cancel|close)\b\s*([\s\S]*)$/i);
+        if (!am) return getAirlock().then(function (rec) { return { ack: airlockStatusAck(rec) + '\nusage: ' + pfx + ' airlock join - ' + pfx + ' airlock ai [n] - ' + pfx + ' airlock start - ' + pfx + ' airlock clue <word> - ' + pfx + ' airlock vote [@user] - ' + pfx + ' airlock steal <word> - ' + pfx + ' airlock scores' }; });
+        var asub = am[1].toLowerCase(), arest = (am[2] || '').trim();
+        if (asub === 'join') {
+          return airlockJoin(uid, c && c.authorName).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'seat taken (' + r.value.count + ' at the table). mods start with ' + pfx + ' airlock start' };
+          });
+        }
+        if (asub === 'scores') {
+          return getAirlock().then(function (rec) { return { ack: airlockScores(rec) }; });
+        }
+        if (asub === 'clue') {
+          return airlockClue(uid, c && c.authorName, arest).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            if (r.value && r.value.rec) {
+              var rr = r.value.rec.active;
+              return { ack: '\u201c' + rr.clues[uid] + '\u201d locked in -- ' + airlockBoardText(rr) + (r.value.banter ? '\n' + r.value.banter : '') };
+            }
+            return { ack: '\u201c' + arest.split(/\s+/)[0] + '\u201d locked in (' + r.value.count + ' in)' };
+          });
+        }
+        if (asub === 'vote') {
+          if (!arest) {
+            if (!isMod(uid)) return Promise.resolve({ ack: 'voting opens on its own once every clue is in -- or a mod forces it with ' + pfx + ' airlock vote' });
+            return airlockOpenVoting(uid).then(function (r) {
+              if (!r.ok) return { ack: r.reason };
+              return { ack: airlockBoardText(r.value.rec.active) + (r.value.banter ? '\n' + r.value.banter : '') + '\n' + pfx + ' airlock vote @user' };
+            });
+          }
+          return airlockVote(uid, c && c.authorName, arest).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'vote locked in (' + r.value.count + ')' + (r.value.allIn ? ' -- all votes in, a mod closes it' : '') };
+          });
+        }
+        if (asub === 'steal') {
+          return airlockSteal(uid, arest).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'AIRLOCK over: ' + r.result };
+          });
+        }
+        if (asub === 'start') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can start the airlock (' + pfx + ' airlock join to take a seat)' });
+          return airlockStart(uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            var a = r.value.rec.active;
+            var names = a.players.map(function (p) { return p.name; }).join(', ');
+            var note = r.value.dropped && r.value.dropped.length ? ' (could not DM: ' + r.value.dropped.join(', ') + ' -- dropped)' : '';
+            return { ack: 'AIRLOCK ' + a.id + ': ' + names + ' seated, secrets dealt. Say one word with ' + pfx + ' airlock clue <word>.' + note };
+          });
+        }
+        if (asub === 'ai') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can add AI crewmates' });
+          return airlockAi(uid, arest || 1).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'AI crewmate' + (r.value.added === 1 ? '' : 's') + ' seated (' + r.value.count + ' at the table)' };
+          });
+        }
+        if (asub === 'cancel') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can cancel the airlock' });
+          return airlockCancel(uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'airlock cancelled -- table cleared' };
+          });
+        }
+        if (asub === 'close') {
+          if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can close the airlock' });
+          return airlockClose(uid, 'closed').then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            if (r.value && r.value.steal) return { ack: 'airlock vented ' + r.value.name + ' -- the saboteur was caught and gets one steal-guess: ' + pfx + ' airlock steal <word>' };
+            return { ack: 'AIRLOCK over: ' + r.result };
+          });
+        }
+        return getAirlock().then(function (rec) { return { ack: airlockStatusAck(rec) }; });
+      } },
+      { verb: 'ticket',  modOnly: false, help: 'ticket open <subject> - ticket list - ticket show <id> - ticket close <id> [reason] (mods: ticket claim <id> - ticket priority <id> low|normal|high - ticket transcript <id>)', handler: function (uid, c) {
+        var pfx = cfg.commandPrefix || '!chloe';
+        var aargs = String((c && c.rawArgs) || '').trim();
+        var m = aargs.match(/^(open|close|claim|priority|transcript|list|show)\b\s*([\s\S]*)$/i);
+        if (!m || /^(list|show)$/i.test(m[1]) && !m[2]) {
+          return ticketList(uid, isMod(uid)).then(function (r) {
+            if (!r.value.length) return { ack: 'no tickets on record -- open one with ' + pfx + ' ticket open <subject>' };
+            return { ack: 'tickets (' + r.value.length + '):\n' + r.value.slice(-12).map(function (it) { return '#' + it.id + ' [' + it.priority + '/' + it.status + (it.claimedBy ? '/claimed by ' + (it.claimedByName || it.claimedBy) : '') + '] ' + it.subject.slice(0, 80); }).join('\n') };
+          });
+        }
+        var op = m[1].toLowerCase(), rest = (m[2] || '').trim();
+        if (op === 'list') {
+          return ticketList(uid, isMod(uid)).then(function (r) {
+            if (!r.value.length) return { ack: 'no tickets on record' };
+            return { ack: 'tickets (' + r.value.length + '):\n' + r.value.slice(-12).map(function (it) { return '#' + it.id + ' [' + it.priority + '/' + it.status + (it.claimedBy ? '/claimed by ' + (it.claimedByName || it.claimedBy) : '') + '] ' + it.subject.slice(0, 80); }).join('\n') };
+          });
+        }
+        if (op === 'open') {
+          return ticketOpen(uid, c && c.authorName, rest).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'ticket #' + r.value.id + ' opened -- a mod will pick it up (priority normal)' };
+          });
+        }
+        if (op === 'show') {
+          return ticketList(uid, isMod(uid)).then(function (r) {
+            var hit = null;
+            for (var i = 0; i < r.value.length; i++) if (r.value[i].id === Number(rest)) { hit = r.value[i]; break; }
+            if (!hit) return { ack: 'no ticket #' + rest };
+            return { ack: ticketTranscriptText(hit) };
+          });
+        }
+        if (op === 'close') {
+          var cm = rest.match(/^(\d+)\s*([\s\S]*)$/);
+          if (!cm) return Promise.resolve({ ack: 'usage: ' + pfx + ' ticket close <id> [reason]' });
+          return ticketClose(cm[1], uid, cm[2] || '').then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'ticket #' + r.value.id + ' closed' };
+          });
+        }
+        if (op === 'claim') {
+          var clm = rest.match(/^(\d+)\s*$/);
+          if (!clm) return Promise.resolve({ ack: 'usage: ' + pfx + ' ticket claim <id>' });
+          return ticketClaim(clm[1], uid, c && c.authorName).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'ticket #' + r.value.id + ' claimed by ' + (r.value.claimedByName || 'a mod') + ' -- on it' };
+          });
+        }
+        if (op === 'priority') {
+          var pm = rest.match(/^(\d+)\s+(\S+)\s*$/);
+          if (!pm) return Promise.resolve({ ack: 'usage: ' + pfx + ' ticket priority <id> low|normal|high' });
+          return ticketSetPriority(pm[1], pm[2], uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'ticket #' + r.value.id + ' priority ' + r.value.priority };
+          });
+        }
+        if (op === 'transcript') {
+          return ticketTranscript(rest.split(/\s+/)[0], uid).then(function (r) {
+            if (!r.ok) return { ack: r.reason };
+            return { ack: 'transcript posted to the modlog:\n' + r.text.slice(0, 1500) };
+          });
+        }
+        return Promise.resolve({ ack: 'usage: ' + pfx + ' ticket open <subject> - ' + pfx + ' ticket list|show|close|claim' });
       } },
       { verb: 'policy',    modOnly: false, help: 'policy [allow|ask|deny] (gate its proactive output: beats, check-ins, lull, thoughts feed, news — setting is mods-only)', handler: function (uid, c) {
         var a = normArg(c);
@@ -3507,6 +5598,165 @@
           return { ack: 'sending you your recent lines — check your DMs.', dmTo: String(uid), dmBody: body };
         });
       } },
+      { verb: 'dm',        modOnly: false, help: 'dm (I open a DM with you so we can talk 1:1) / dm stop (close your DM session)', handler: function (uid, c) {
+          var sub = String((c && c.rawArgs) || '').trim().toLowerCase();
+          var pfx = cfg.commandPrefix || '!chloe';
+          if (sub === 'stop' || sub === 'close' || sub === 'off') {
+            return Promise.resolve({ ack: 'closing our DM session — I will stop polling it. (Your messages stay where they are.)', dmForgetTouched: { user: String(uid) } });
+          }
+          if (sub) return Promise.resolve({ ack: 'usage: ' + pfx + ' dm — or ' + pfx + ' dm stop' });
+          if (typeof cfg.openDM !== 'function') return Promise.resolve({ ack: 'DMs are unavailable right now (no DM transport) — ask the operator to check the setup' });
+          return Promise.resolve(userStore().get(partKey(uid))).then(function (p) {
+            var last = (p && p.lastDmOpenAt) || 0;
+            if (clock.now() - last < DM_OPEN_COOLDOWN_MS) return { ack: 'you already have a DM with me — check your DMs' };
+            return Promise.resolve(cfg.openDM(String(uid))).then(function (chId) {
+              if (!chId) return { ack: 'could not open a DM (we must share a server, and you must allow DMs from server members)' };
+              var name = (p && p.name) || '';
+              var hello = 'hey' + (name ? ' ' + name : '') + ' — this is our private channel. Talk to me here any time; ' + pfx + ' help lists what I can do 1:1, ' + pfx + ' dm stop closes this.';
+              var rec = { ack: 'opening a DM with you — check your DMs.', dmTo: String(uid), dmBody: hello, dmSessionTouched: { channelId: String(chId), user: String(uid), name: name } };
+              var np = p || {}; np.lastDmOpenAt = clock.now();
+              return Promise.resolve(userStore().set(partKey(uid), np)).then(function () { return rec; });
+            }, function (e) { return { ack: 'could not open a DM (' + ((e && e.message) || e) + ')' }; });
+          });
+        } },
+      { verb: 'mystyle',  modOnly: false, help: 'mystyle [words] (how I talk to YOU: tone/emoji/length) / mystyle clear (mods: mystyle clear @u)', handler: function (uid, c) {
+          var raw = String((c && c.rawArgs) || '').trim();
+          var pfx = cfg.commandPrefix || '!chloe';
+          var tid = c && c.targetId;
+          if (tid && String(tid) !== String(uid)) {
+            if (!/^clear\b/i.test(raw)) return Promise.resolve({ ack: 'usage: ' + pfx + ' mystyle [words] — styles are personal, you can only set your own' });
+            if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can clear someone else\'s style' });
+            return Promise.resolve(userStore().get(partKey(tid))).then(function (p) {
+              if (p && p.styleNote) delete p.styleNote;
+              return Promise.resolve(p ? userStore().set(partKey(tid), p) : true).then(function () {
+                return appendModLog({ at: clock.now(), byModId: String(uid), action: 'mystyle-clear', reason: String(tid) }).then(function () {
+                  return { ack: 'cleared the style note for ' + tid };
+                });
+              });
+            });
+          }
+          if (/^clear\b/i.test(raw)) {
+            return Promise.resolve(userStore().get(partKey(uid))).then(function (p) {
+              if (!p || !p.styleNote) return { ack: 'you have no style note set — ' + pfx + ' mystyle <words> to set one (e.g. concise, playful, lots of emoji)' };
+              delete p.styleNote;
+              return Promise.resolve(userStore().set(partKey(uid), p)).then(function () { return { ack: 'cleared your style note' }; });
+            });
+          }
+          if (!raw) {
+            return Promise.resolve(userStore().get(partKey(uid))).then(function (p) {
+              if (p && p.styleNote) return { ack: 'your style note: "' + p.styleNote + '"' };
+              return { ack: 'you have no style note — ' + pfx + ' mystyle <words> to set one (e.g. concise, playful, lots of emoji)' };
+            });
+          }
+          var clean = cleanStyleNote(raw);
+          if (!clean) return Promise.resolve({ ack: 'that has nothing usable in it — try a few words (e.g. concise, playful)' });
+          return Promise.resolve(userStore().get(partKey(uid))).then(function (p) {
+            var np = p || {}; np.styleNote = clean;
+            return Promise.resolve(userStore().set(partKey(uid), np)).then(function () { return { ack: 'saved your style note: "' + clean + '"' }; });
+          });
+        } },
+      { verb: 'watch',    modOnly: false, help: 'watch add <word> (DM me when it is said) / watch remove <word> / watch list / watch clear (mods: watch clear @u)', handler: function (uid, c) {
+          var raw = String((c && c.rawArgs) || '').trim();
+          var pfx = cfg.commandPrefix || '!chloe';
+          var tid = c && c.targetId;
+          if (tid && String(tid) !== String(uid)) {
+            if (!/^clear\b/i.test(raw)) return Promise.resolve({ ack: 'usage: ' + pfx + ' watch [add|remove|list|clear] — watches are personal, you can only change your own' });
+            if (!isMod(uid)) return Promise.resolve({ ack: 'only mods can clear someone else\'s watches' });
+            return getWatch().then(function (rec) {
+              if (!rec.byUser[String(tid)]) return { ack: 'no watches set for ' + tid };
+              delete rec.byUser[String(tid)];
+              return setWatch(rec).then(function () {
+                return appendModLog({ at: clock.now(), byModId: String(uid), action: 'watch-clear', reason: String(tid) }).then(function () {
+                  return { ack: 'cleared watches for ' + tid };
+                });
+              });
+            });
+          }
+          if (/^clear\b/i.test(raw)) {
+            return getWatch().then(function (rec) {
+              if (!rec.byUser[String(uid)] || !rec.byUser[String(uid)].length) return { ack: 'you are not watching any words' };
+              delete rec.byUser[String(uid)];
+              return setWatch(rec).then(function () { return { ack: 'cleared your watched words' }; });
+            });
+          }
+          if (/^list\b/i.test(raw) || !raw) {
+            return getWatch().then(function (rec) {
+              var ws = rec.byUser[String(uid)] || [];
+              if (!ws.length) return { ack: 'you are not watching any words — ' + pfx + ' watch add <word> to get a DM when it is said' };
+              return { ack: 'you are watching: ' + ws.join(', ') };
+            });
+          }
+          var isDel = /^(remove|del|delete|-)\b/i.test(raw);
+          var wraw = raw.replace(/^(add|\+|remove|del|delete|-)\b\s*/i, '');
+          var cw = cleanWatchWord(wraw);
+          if (!cw.ok) return Promise.resolve({ ack: cw.reason });
+          return getWatch().then(function (rec) {
+            var mine = rec.byUser[String(uid)] || [];
+            if (isDel) {
+              var ix = mine.indexOf(cw.word);
+              if (ix < 0) return { ack: '"' + cw.word + '" is not in your watch list' };
+              mine.splice(ix, 1);
+              if (mine.length) rec.byUser[String(uid)] = mine; else delete rec.byUser[String(uid)];
+              return setWatch(rec).then(function () { return { ack: 'stopped watching "' + cw.word + '"' + (mine.length ? ' (' + mine.length + ' left: ' + mine.join(', ') + ')' : '') }; });
+            }
+            if (mine.indexOf(cw.word) >= 0) return { ack: '"' + cw.word + '" is already in your watch list' };
+            if (mine.length >= WATCH_MAX_PER_USER) return { ack: 'you already watch ' + mine.length + ' words (max ' + WATCH_MAX_PER_USER + ') — remove one first' };
+            mine.push(cw.word);
+            rec.byUser[String(uid)] = mine;
+            return setWatch(rec).then(function () { return { ack: 'watching "' + cw.word + '" — I will DM you when it is said here' }; });
+          });
+        } },
+      { verb: 'mytag',    modOnly: false, help: 'mytag add <name> <text> (your own snippet) / mytag <name> / mytag list / mytag edit <name> <text> / mytag del <name>', handler: function (uid, c) {
+          var raw = String((c && c.rawArgs) || '').trim();
+          var pfx = cfg.commandPrefix || '!chloe';
+          var tid = c && c.targetId;
+          if (tid && String(tid) !== String(uid)) return Promise.resolve({ ack: 'usage: ' + pfx + ' mytag [add|list|edit|del] — snippets are personal, you can only use your own' });
+          if (/^list\b/i.test(raw) || !raw) {
+            return Promise.resolve(userStore().get(partKey(uid))).then(function (p) {
+              var tags = (p && p.myTags) || {};
+              var names = Object.keys(tags);
+              if (!names.length) return { ack: 'you have no snippets — ' + pfx + ' mytag add <name> <text> to save one' };
+              return { ack: 'your snippets: ' + names.sort().join(', ') };
+            });
+          }
+          var mAdd = raw.match(/^(add|\+)\b\s*(\S+)?\s*([\s\S]*)$/i);
+          var mEdit = raw.match(/^(edit|update|&)\b\s*(\S+)?\s*([\s\S]*)$/i);
+          var mDel = raw.match(/^(del|delete|remove|-)\b\s*(\S+)?\s*$/i);
+          if (mAdd || mEdit) {
+            var m = mAdd || mEdit, isAdd = !!mAdd;
+            var cn = cleanMyTagName(m[2] || '');
+            if (!cn.ok) return Promise.resolve({ ack: cn.reason });
+            var ct = cleanMyTagText(m[3] || '');
+            if (!ct) return Promise.resolve({ ack: 'that has nothing usable in it — add some text after the name' });
+            return Promise.resolve(userStore().get(partKey(uid))).then(function (p) {
+              var np = p || {}, tags = np.myTags || {};
+              if (isAdd && tags[cn.name] !== undefined) return { ack: '"' + cn.name + '" already exists — ' + pfx + ' mytag edit ' + cn.name + ' <text> to change it, or del to drop it' };
+              if (!isAdd && tags[cn.name] === undefined) return { ack: 'you have no snippet named "' + cn.name + '"' };
+              if (isAdd && Object.keys(tags).length >= MYTAG_MAX_PER_USER) return { ack: 'you already have ' + Object.keys(tags).length + ' snippets (max ' + MYTAG_MAX_PER_USER + ') — del one first' };
+              tags[cn.name] = ct; np.myTags = tags;
+              return Promise.resolve(userStore().set(partKey(uid), np)).then(function () { return { ack: (isAdd ? 'saved' : 'updated') + ' snippet "' + cn.name + '"' }; });
+            });
+          }
+          if (mDel) {
+            var dn = cleanMyTagName(mDel[2] || '');
+            if (!dn.ok) return Promise.resolve({ ack: dn.reason });
+            return Promise.resolve(userStore().get(partKey(uid))).then(function (p) {
+              var tags = (p && p.myTags) || {};
+              if (tags[dn.name] === undefined) return { ack: 'you have no snippet named "' + dn.name + '"' };
+              delete tags[dn.name];
+              var np = p || {}; np.myTags = tags;
+              return Promise.resolve(userStore().set(partKey(uid), np)).then(function () { return { ack: 'dropped snippet "' + dn.name + '"' }; });
+            });
+          }
+          var sn = cleanMyTagName(raw.split(/\s+/)[0]);
+          if (!sn.ok) return Promise.resolve({ ack: sn.reason });
+          if (/\s/.test(raw.trim())) return Promise.resolve({ ack: 'usage: ' + pfx + ' mytag <name> shows it; ' + pfx + ' mytag add <name> <text> saves one' });
+          return Promise.resolve(userStore().get(partKey(uid))).then(function (p) {
+            var tags = (p && p.myTags) || {};
+            if (tags[sn.name] === undefined) return { ack: 'you have no snippet named "' + sn.name + '" — ' + pfx + ' mytag add ' + sn.name + ' <text> to create it' };
+            return { ack: tags[sn.name] };
+          });
+        } },
       { verb: 'why',       modOnly: false, help: 'why [N] (why it has / hasn\'t acted: held output + last decisions)', handler: function (uid, c) {
         var n = Math.max(1, Math.min(10, parseInt(String((c && c.rawArgs) || '').trim(), 10) || 5));
         return actWhy().then(function (w) {
@@ -3532,14 +5782,30 @@
           return { ack: lines.join('\n') };
         });
       } },
-      { verb: 'poll',      modOnly: true, help: 'poll <question> | <a> | <b> [...]  /  poll close', handler: function (modId, c) {
+      { verb: 'poll',      modOnly: true, help: 'poll <question> | <a> | <b> [...]  /  poll quorum <n>  /  poll close  /  poll cancel (drop with no tally)', handler: function (modId, c) {
           var args = String((c && c.rawArgs) || '').trim();
           if (!args) {
             return Promise.resolve(store.get(POLL_KEY)).then(function (rec) {
-              return rec && rec.messageId ? { ack: 'open poll: \u201c' + rec.question + '\u201d \u2014 ' + cfg.commandPrefix + ' poll close to tally' } : { ack: 'no poll is open \u2014 ' + cfg.commandPrefix + ' poll <question> | <a> | <b>' };
+              return rec && rec.messageId ? { ack: 'open poll: \u201c' + rec.question + '\u201d \u2014 ' + cfg.commandPrefix + ' poll close to tally' + (rec.quorum > 0 ? ' (quorum ' + rec.quorum + ')' : '') } : { ack: 'no poll is open \u2014 ' + cfg.commandPrefix + ' poll <question> | <a> | <b>' };
             });
           }
           if (/^(close|end|tally)$/i.test(args)) return pollClose();
+          if (/^cancel$/i.test(args)) {
+            return Promise.resolve(store.get(POLL_KEY)).then(function (rec) {
+              if (!rec || !rec.messageId) return { ack: 'no poll is open' };
+              var q = String(rec.question || '').slice(0, 80);
+              return Promise.resolve(store.del(POLL_KEY)).then(function () {
+                log('[chloe.poll] cancelled (no tally): ' + q);
+                return { ack: 'poll dropped with no tally: \u201c' + q + '\u201d' };
+              });
+            });
+          }
+          if (/^quorum\b/i.test(args)) {
+            var qraw = args.replace(/^quorum\b/i, '').trim();
+            return pollSetQuorum(qraw).then(function (qr) {
+              return qr && qr.ok ? { ack: 'quorum set: ' + qr.quorum + ' votes needed for this poll to count' } : { ack: (qr && qr.reason) || 'could not set quorum' };
+            });
+          }
           var parts = splitPipe(args, 50);
           if (parts.length < 3) return Promise.resolve({ ack: 'a poll needs a question and at least two options: poll <question> | <a> | <b>' });
           if (parts[0].length > 200) return Promise.resolve({ ack: 'keep the question to 200 characters or fewer (it is ' + parts[0].length + ')' });
@@ -3547,6 +5813,216 @@
           if (longOpt) return Promise.resolve({ ack: 'keep each option to 80 characters or fewer (one is ' + longOpt.length + ')' });
           if (parts.length > 10) return Promise.resolve({ ack: 'nine options max' });
           return pollCreate(parts[0].slice(0, 200), parts.slice(1).map(function (o) { return o.slice(0, 80); }));
+        } },
+      { verb: 'quote',     modOnly: false, help: 'quote [n|text] (random) / quote add "text" - author / quote list [n] / quote del <n>', handler: function (modId, c) {
+          var args = String((c && c.rawArgs) || '').trim();
+          if (!args) {
+            return quoteRandom().then(function (r) {
+              return r ? { ack: formatQuote(r) } : { ack: 'no quotes saved yet -- add one with ' + cfg.commandPrefix + ' quote add "text" - author' };
+            });
+          }
+          var qlm = args.match(/^list\b\s*(\d+)?\s*$/i);
+          if (qlm) {
+            var qn = qlm[1] ? Math.max(1, Math.min(10, Number(qlm[1]))) : 5;
+            return getQuotes().then(function (q) {
+              if (!q.items.length) return { ack: 'no quotes saved yet -- add one with ' + cfg.commandPrefix + ' quote add "text" - author' };
+              var tail = q.items.slice(-qn);
+              return { ack: 'quotes (latest ' + tail.length + ' of ' + q.items.length + '):\n' + tail.map(formatQuote).join('\n') };
+            });
+          }
+          if (/^add\b/i.test(args)) {
+            var rest = args.replace(/^add\b/i, '').trim();
+            var mq = rest.match(/^"([\s\S]+?)"\s*([\s\S]*)$/);
+            var parts;
+            if (mq) {
+              var tail = mq[2].trim().replace(/^-\s*/, '').replace(/^by\s+/i, '');
+              parts = { text: mq[1], by: tail };
+            } else parts = splitQuoteAuthor(rest);
+            if (!parts.text) return Promise.resolve({ ack: 'give me the quote text: ' + cfg.commandPrefix + ' quote add "text" - author' });
+            return quoteAdd(parts.text, parts.by || c.authorName || '').then(function (r) {
+              return r.ok ? { ack: '#' + r.value.id + ' saved: "' + r.value.text.slice(0, 120) + '" - ' + r.value.by } : { ack: r.reason };
+            });
+          }
+          if (/^del(ete)?\b/i.test(args)) {
+            if (!isMod(modId)) return Promise.resolve({ ack: 'only a mod can delete quotes' });
+            var nstr = args.replace(/^del(ete)?\b/i, '').trim();
+            if (!/^\d+$/.test(nstr)) return Promise.resolve({ ack: 'which number? ' + cfg.commandPrefix + ' quote del <n>' });
+            return quoteDel(Number(nstr)).then(function (r) {
+              return r.ok ? { ack: 'forgot quote #' + r.value.id } : { ack: r.reason };
+            });
+          }
+          if (/^\d+$/.test(args)) {
+            return quoteGet(Number(args)).then(function (r) {
+              if (r.ok) return { ack: formatQuote(r.value) };
+              return { ack: r.reason === 'no quotes saved yet' ? (r.reason + ' -- add one with ' + cfg.commandPrefix + ' quote add "text" - author') : r.reason };
+            });
+          }
+          return quoteFind(args).then(function (hit) {
+            return hit ? { ack: formatQuote(hit) } : { ack: 'no quote matching "' + args.slice(0, 60) + '"' };
+          });
+        } },
+      { verb: 'karma',     modOnly: false, help: 'karma [@user] (score + board) / karma top [n] / karma guild [n] / karma on|off / karma emotes add|remove <emoji> / karma block|unblock @user', handler: function (modId, c) {
+          var pfx = cfg.commandPrefix || '!chloe';
+          var aargs = String((c && c.rawArgs) || '').trim();
+          function boardAck(board, title) {
+            if (!board.length) return title + '\nno karma yet -- reactions with tracked emotes earn it';
+            return title + '\n' + board.map(function (e, i) { return (i + 1) + '. <@' + e.uid + '> -- ' + e.score; }).join('\n');
+          }
+          if (!aargs) {
+            return karmaScore(modId).then(function (ms) {
+              return karmaBoard(10).then(function (b) { return { ack: 'your karma here: ' + ms + '\n' + boardAck(b, 'top karma:') }; });
+            });
+          }
+          var gm = aargs.match(/^guild\b\s*(\d+)?/i);
+          if (gm) {
+            if (typeof cfg.getKarmaGuild !== 'function') return Promise.resolve({ ack: 'guild roll-up needs a current engine -- try again after Stop+Start' });
+            var gn = gm[1] ? Math.max(1, Math.min(20, Number(gm[1]))) : 10;
+            return Promise.resolve(cfg.getKarmaGuild()).then(function (agg) {
+              var nch = (agg && agg.channelCount) || 0;
+              return karmaGuildBoard(agg, gn).then(function (b) {
+                if (!b.length) return { ack: 'no karma anywhere yet -- reactions with tracked emotes earn it' };
+                return { ack: 'guild karma (' + nch + ' channel' + (nch === 1 ? '' : 's') + '):\n' + b.map(function (e, i) { return (i + 1) + '. <@' + e.uid + '> -- ' + e.score; }).join('\n') };
+              });
+            }, function () { return { ack: 'could not read the guild banks right now' }; });
+          }
+          var tm = aargs.match(/^top\b\s*(\d+)?/i);
+          if (tm) {
+            var tn = tm[1] ? Math.max(1, Math.min(20, Number(tm[1]))) : 10;
+            return karmaBoard(tn).then(function (b) { return { ack: boardAck(b, 'top karma:') }; });
+          }
+          var om = aargs.match(/^(on|off)$/i);
+          if (om) {
+            if (!isMod(modId)) return Promise.resolve({ ack: 'only a mod can turn karma ' + om[1].toLowerCase() });
+            return setKarmaOn(om[1].toLowerCase() === 'on').then(function (r) {
+              var k = karmaState();
+              var res = { ack: r.on ? ('karma on' + ((!k.add.length && !k.del.length) ? ' -- no emotes tracked yet, add with ' + pfx + ' karma emotes add <emoji>' : '')) : 'karma off' };
+              res.karmaTouched = true; res.karma = k;
+              return res;
+            });
+          }
+          var em = aargs.match(/^emotes?\s+(add|remove)\s+([\s\S]+)$/i);
+          if (em) {
+            if (!isMod(modId)) return Promise.resolve({ ack: 'only a mod can change karma emotes' });
+            var w = em[1].toLowerCase() === 'add' ? 'add' : 'del';
+            var names = em[2].trim().split(/\s+/), chain = Promise.resolve(), oks = [], fails = [];
+            names.forEach(function (nm) {
+              chain = chain.then(function () {
+                return (w === 'add' ? addKarmaEmote('add', nm) : dropKarmaEmote('del', nm)).then(function (r) {
+                  if (r.ok) oks.push(nm); else fails.push(nm + ' (' + r.reason + ')');
+                });
+              });
+            });
+            return chain.then(function () {
+              var res = { ack: ((w === 'add' ? 'tracking ' : 'untracked ') + (oks.length ? oks.join(' ') : 'nothing') + (fails.length ? ' -- skipped: ' + fails.join('; ') : '')) };
+              res.karmaTouched = true; res.karma = karmaState();
+              return res;
+            });
+          }
+          var bm = aargs.match(/^(block|unblock)\b\s*([\s\S]*)$/i);
+          if (bm) {
+            var bop = bm[1].toLowerCase();
+            if (!isMod(modId)) return Promise.resolve({ ack: 'only a mod can ' + bop + ' karma' });
+            var tgt = (c && c.targetId) || (bm[2] || '').trim();
+            if (!isSnowflakeId(tgt)) return Promise.resolve({ ack: 'which user? mention them: ' + pfx + ' karma ' + bop + ' @user' });
+            return (bop === 'block' ? blockKarma(tgt) : unblockKarma(tgt)).then(function (r) {
+              if (!r.ok) return { ack: r.reason };
+              var res = { ack: (bop === 'block' ? 'blocked <@' + tgt + '> from earning karma' : 'unblocked <@' + tgt + '> -- reactions count again') };
+              res.karmaTouched = true; res.karma = karmaState();
+              return res;
+            });
+          }
+          if (c && c.targetId) {
+            return karmaScore(c.targetId).then(function (ms) { return { ack: '<@' + c.targetId + '> karma here: ' + ms }; });
+          }
+          return Promise.resolve({ ack: 'usage: ' + pfx + ' karma [@user] / karma top [n] / karma on|off / karma emotes add|remove <emoji> / karma block|unblock @user' });
+        } },
+      { verb: 'starboard', modOnly: true, help: 'starboard show / starboard set channel|threshold|emote|karma <value> / starboard disable', handler: function (modId, c) {
+          var pfx = cfg.commandPrefix || '!chloe';
+          var aargs = String((c && c.rawArgs) || '').trim();
+          function showLine() {
+            var k = starboardState();
+            if (!k.channel) return { ack: 'starboard is off -- point it at a channel: ' + pfx + ' starboard set channel <channel-id>' };
+            return { ack: 'starboard: channel ' + k.channel + ', ' + k.threshold + 'x ' + k.emote + ', +' + k.karmaGain + ' karma per pickup' };
+          }
+          function done(r) {
+            if (!r.ok) return { ack: r.reason };
+            var k = r.starboard;
+            var res = { ack: k.channel ? ('starboard: channel ' + k.channel + ', ' + k.threshold + 'x ' + k.emote + ', +' + k.karmaGain + ' karma per pickup') : 'starboard disabled' };
+            res.starboardTouched = true; res.starboard = k;
+            return res;
+          }
+          if (!aargs || /^show$/i.test(aargs)) return Promise.resolve(showLine());
+          var sm = aargs.match(/^set\s+(channel|threshold|emote|karma)\b\s*([\s\S]*)$/i);
+          if (sm) {
+            var field = sm[1].toLowerCase(), val = (sm[2] || '').trim(), patch = {};
+            if (!val) return Promise.resolve({ ack: 'starboard set ' + field + ' needs a value' + (field === 'channel' ? ' (a channel id -- or ' + pfx + ' starboard disable)' : '') });
+            if (field === 'channel') patch.channel = val;
+            else if (field === 'threshold') patch.threshold = Number(val);
+            else if (field === 'emote') patch.emote = (val.split(/\s+/)[0] || '');
+            else patch.karmaGain = Number(val);
+            return setStarboard(patch).then(done);
+          }
+          if (/^disable$/i.test(aargs)) return setStarboard({ channel: '' }).then(done);
+          return Promise.resolve({ ack: 'usage: ' + pfx + ' starboard show / starboard set channel|threshold|emote|karma <value> / starboard disable' });
+        } },
+      { verb: 'report',    modOnly: true, help: 'report add <warn|ad> @user [in 7d] <reason> / report list @user / report revoke <id> [yes] [reason]', handler: function (modId, c) {
+          var pfx = cfg.commandPrefix || '!chloe';
+          var aargs = String((c && c.rawArgs) || '').trim();
+          if (/^add\b/i.test(aargs)) {
+            var rest = aargs.replace(/^add\b/i, '').trim();
+            var tm = rest.match(/^(warn|ad)\b\s*([\s\S]*)$/i);
+            if (!tm) return Promise.resolve({ ack: 'warn or ad? ' + pfx + ' report add <warn|ad> @user [in 7d] <reason>' });
+            var after = (tm[2] || '').trim();
+            var tgt = (c && c.targetId) || '';
+            if (!tgt) {
+              var um = after.match(/^(\d{8,32})\b\s*([\s\S]*)$/);
+              if (um) { tgt = um[1]; after = (um[2] || '').trim(); }
+            } else {
+              after = after.replace(/^<@!?\d+>\s*/, '');
+            }
+            if (!tgt) return Promise.resolve({ ack: 'report whom? mention the user: ' + pfx + ' report add ' + tm[1].toLowerCase() + ' @user <reason>' });
+            var exMs = null;
+            var im = after.match(/^in\s+(\S+)\s+([\s\S]*)$/i);
+            if (im) {
+              var dur = parseReportDur(im[1]);
+              if (dur === null) return Promise.resolve({ ack: 'expiry looks like `in 7d`, `in 24h` or `in 30m` (within a year)' });
+              if (dur < 0) return Promise.resolve({ ack: 'expiry must be within a year' });
+              exMs = dur; after = (im[2] || '').trim();
+            }
+            return reportAdd(tm[1], tgt, after, modId, exMs).then(function (r) {
+              if (!r.ok) return { ack: r.reason };
+              return { ack: '#' + r.value.id + ' filed: ' + r.value.type + ' on <@' + r.value.user + '>' + (r.value.expires ? (' (expires in ' + humanGap(r.value.expires - clock.now()) + ')') : '') + ' -- ' + r.value.reason.slice(0, 120) };
+            });
+          }
+          var lm = aargs.match(/^list\b\s*([\s\S]*)$/i);
+          if (lm) {
+            var lt = (c && c.targetId) || (((lm[1] || '').trim().match(/^(\d{8,32})/) || [])[1] || '');
+            if (!lt) return Promise.resolve({ ack: 'list whose reports? mention them: ' + pfx + ' report list @user' });
+            return reportList(lt).then(function (r) {
+              if (!r.value.length) return { ack: 'no reports for <@' + lt + '> -- clean record' };
+              var now = clock.now();
+              var lines = r.value.map(function (it) {
+                return '#' + it.id + ' [' + it.type + '] ' + it.reason.slice(0, 100) + ' (' + humanGap(now - it.at) + ' ago' + (it.expires ? (', expires in ' + humanGap(it.expires - now)) : '') + ')';
+              });
+              return { ack: clipLines('reports for <@' + lt + '>:\n' + lines.join('\n'), 1500) };
+            });
+          }
+          var vm = aargs.match(/^revoke\b\s*(\d+)?\s*([\s\S]*)$/i);
+          if (vm) {
+            if (!vm[1]) return Promise.resolve({ ack: 'which report? ' + pfx + ' report revoke <id>' });
+            var rid = Number(vm[1]), tail = (vm[2] || '').trim();
+            var ym = tail.match(/^yes\b\s*([\s\S]*)$/i);
+            if (ym) {
+              return reportConfirmRevoke(rid, modId, ym[1] || '').then(function (r) {
+                return r.ok ? { ack: 'revoked report #' + rid + ' (' + r.value.type + ' on <@' + r.value.user + '>)' } : { ack: r.reason };
+              });
+            }
+            return reportStageRevoke(rid, modId).then(function (r) {
+              if (!r.ok) return { ack: r.reason };
+              return { ack: 'revocation of #' + rid + ' staged -- confirm with `' + pfx + ' report revoke ' + rid + ' yes` within 5 minutes' };
+            });
+          }
+          return Promise.resolve({ ack: 'usage: ' + pfx + ' report add <warn|ad> @user [in 7d] <reason> / report list @user / report revoke <id> [yes] [reason]' });
         } },
       { verb: 'recap',     modOnly: true, cooldownMs: 20000, aliases: ['\ud83d\udcdc'], help: 'recap', handler: function (modId, c) {
           if (typeof cfg.recapFn !== 'function') return Promise.resolve({ ack: 'recap is not available right now' });
@@ -3556,6 +6032,13 @@
           return assembleContext({ authorId: modId, authorName: '' }).then(function (ctx) {
             return Promise.resolve(cfg.recapFn({ recent: ctx })).then(function (res) {
               var v = (res && res.ok && res.value) ? String(res.value) : 'not much has happened that I can see';
+              var swRecap = outboundSensitiveHit(v);
+              if (swRecap) {
+                log('[chloe.abandon] recap not sent — outbound sensitive word "' + swRecap + '" (refused)');
+                return appendModLog({ at: clock.now(), byModId: modId, action: 'sensitive-outbound', reason: 'recap refused: ' + swRecap }).then(function () {
+                  return done({ ack: 'recap withheld — it tripped the sensitive-words list (logged for review)' });
+                }, function () { return done({ ack: 'recap withheld — it tripped the sensitive-words list (logged for review)' }); });
+              }
               return done({ ack: v, embed: embedFor('Recap', v) });
             }, function () { return done({ ack: 'recap failed' }); });
           });
@@ -3660,7 +6143,8 @@
               return getPendingAct().then(function (pending) {
                 var now = clock.now(), lines = ['timers (this channel):'];
                 (sched.beats || []).forEach(function (b) {
-                  lines.push('- beat "' + b.id + '": ' + (b.lastMs ? ('last fired ' + humanGap(Math.max(0, now - b.lastMs)) + ' ago; ') : 'never fired; ') + (b.dueInMs <= 0 ? 'DUE now' : ('due in ' + humanGap(b.dueInMs))));
+                  if (b.cron) lines.push('- beat "' + b.id + '" (cron `' + b.cron + '`): ' + (b.lastMs ? ('last fired ' + humanGap(Math.max(0, now - b.lastMs)) + ' ago; ') : 'never fired; ') + (b.dueInMs == null ? 'no occurrence in the next year' : (b.dueInMs <= 0 ? 'DUE now' : ('due in ' + humanGap(b.dueInMs)))));
+                  else lines.push('- beat "' + b.id + '": ' + (b.lastMs ? ('last fired ' + humanGap(Math.max(0, now - b.lastMs)) + ' ago; ') : 'never fired; ') + (b.dueInMs <= 0 ? 'DUE now' : ('due in ' + humanGap(b.dueInMs))));
                 });
                 if (!(sched.beats || []).length) lines.push('- beats: none configured');
                 var lr = nst.lastRun;
@@ -3710,8 +6194,13 @@
       { verb: 'lockdown',  modOnly: true, aliases: ['lock', '\ud83d\udd12'], help: 'lockdown', handler: function () { engageMode = 'locked'; log('[chloe.mode] lockdown (mods only)'); return Promise.resolve({ ack: 'locked down \u2014 I\u2019ll only respond to mods until you ' + cfg.commandPrefix + ' unlock.' }); } },
       { verb: 'unlock',    modOnly: true, aliases: ['\ud83d\udd13'], help: 'unlock', handler: function () { engageMode = 'normal'; log('[chloe.mode] back to normal'); return Promise.resolve({ ack: 'unlocked \u2014 back to normal.' }); } },
       { verb: 'open',      modOnly: true, aliases: ['openchat', '\ud83d\udce2'], help: 'open', handler: function () { engageMode = 'open'; log('[chloe.mode] open (reply to everyone)'); return Promise.resolve({ ack: 'open mode \u2014 I\u2019ll reply to everyone in here. ' + cfg.commandPrefix + ' unlock to stop.' }); } },
-      { verb: 'help',      modOnly: true, cooldownMs: 5000, aliases: ['?', '\ud83c\udd98'], handler: function () { return Promise.resolve({ ack: helpText(), embed: helpEmbed() }); } },
-      { verb: 'do',        modOnly: true, help: 'do {json task}', handler: function (modId, c) {
+      { verb: 'help',      modOnly: false, cooldownMs: 5000, aliases: ['?', '\ud83c\udd98'], help: 'help [command] (this list; mods see every command)', handler: function (uid, c) {
+          var m = isMod(uid);
+          var w = String((c && c.rawArgs) || '').trim().split(/\s+/).filter(Boolean)[0] || '';
+          if (w) return Promise.resolve({ ack: helpVerbDetail(w, m) });
+          return Promise.resolve({ ack: helpText(m ? undefined : false), embed: helpEmbed(m ? undefined : false) });
+        } },
+      { verb: 'do',        modOnly: true, help: 'do {json task} (tasks: summarize, recap, roster, remindme, search, fetch, time, todo_add, todo_list, todo_done, todo_clear, almanac, roll, calc, catchup, handoff, find, todo_plan, review)', handler: function (modId, c) {
           var parsed = parseJob(c.reason || '');
           if (!parsed.ok) return Promise.resolve({ ack: 'job rejected: ' + parsed.reason + '. Allowed: ' + describeJobs().join('; ') });
           return executeJob(parsed.job.task, parsed.job.args, { authorId: modId, authorName: '' });
@@ -3737,7 +6226,7 @@
             }
           }
           if (!parsed.ok) return Promise.resolve({ ack: 'image request rejected: ' + parsed.reason });
-          if (paint.queue.length >= cfg.imageQueueMax) return Promise.resolve({ ack: "i've got a full image queue right now \u2014 try again in a moment" });
+          if (paint.queue.length >= cfg.imageQueueMax) return Promise.resolve({ ack: "i've got a full image queue right now (" + paint.queue.length + "/" + cfg.imageQueueMax + ") \u2014 try again in a moment" });
           var v = parsed.value, now = clock.now();
           var qItem = { messageId: c.messageId, authorId: modId, authorName: c.authorName || '', prompt: v.prompt, resolution: v.resolution, dm: v.dm, at: now };
           if (v.guidanceScale != null) qItem.guidanceScale = v.guidanceScale;
@@ -3753,8 +6242,10 @@
           var m = args.match(/^(?:me\s+)?(?:in\s+)?(\d+)\s*([smhd])\b[\s,:-]*(.+)$/i) || args.match(/^(?:me\s+)?(.+?)\s+in\s+(\d+)\s*([smhd])\b$/i);
           if (!m) return Promise.resolve({ ack: 'usage: ' + cfg.commandPrefix + ' remind 10m take the pizza out (or 2h / 1d)' });
           var minutes, text;
-          if (m.length === 4 && /^\d+$/.test(m[1])) { minutes = Math.round(durToMs(m[1], m[2]) / 60000); text = m[3]; }
-          else { minutes = Math.round(durToMs(m[2], m[3]) / 60000); text = m[1]; }
+          var rdur = (m.length === 4 && /^\d+$/.test(m[1])) ? parseDuration(m[1] + m[2], { units: 'smhd' }) : parseDuration(m[2] + m[3], { units: 'smhd' });
+          if (!rdur.ok) return Promise.resolve({ ack: 'usage: ' + cfg.commandPrefix + ' remind 10m take the pizza out (or 2h / 1d)' });
+          if (m.length === 4 && /^\d+$/.test(m[1])) { minutes = Math.round(rdur.ms / 60000); text = m[3]; }
+          else { minutes = Math.round(rdur.ms / 60000); text = m[1]; }
           if (minutes < 1) minutes = 1;
           var dm = /\b(dm|privately|in private)\b/i.test(args);
           if (dm) text = text.replace(/\b(in (a|my) )?(dm|privately|in private)\b/ig, '').trim();
@@ -3764,14 +6255,28 @@
             return { ack: "got it \u2014 i'll remind you in " + when + (dm ? ' (via dm)' : '') + ': \u201c' + text.slice(0, 80) + '\u201d' };
           });
         } },
-      { verb: 'reminders', modOnly: false, help: 'reminders (list yours) / reminders clear', handler: function (modId, c) {
+      { verb: 'reminders', modOnly: false, help: 'reminders (list yours) / reminders clear [n]', handler: function (modId, c) {
           var arg = String(c.rawArgs || '').trim().toLowerCase();
           if (arg === 'clear' || arg === 'cancel') return clearReminders(modId).then(function (n) { return { ack: n ? ('cleared ' + n + ' reminder' + (n === 1 ? '' : 's')) : 'you had no reminders pending' }; });
+          var cm = arg.match(/^clear\s+(\d+)$/);
+          if (cm) {
+            var cn = Number(cm[1]);
+            return listReminders(modId).then(function (mine) {
+              if (cn < 1 || cn > mine.length) return { ack: 'no reminder #' + cn + ' -- you have ' + mine.length + ' pending' };
+              var drop = mine[cn - 1];
+              return getReminders().then(function (all) {
+                var kept = all.filter(function (r) { return r !== drop && r.id !== drop.id; });
+                return Promise.resolve(store.set(REMIND_KEY, kept)).then(function () {
+                  return { ack: 'cleared reminder #' + cn + ': ' + String(drop.text || '').slice(0, 60) };
+                });
+              });
+            });
+          }
           return listReminders(modId).then(function (list) {
             if (!list.length) return { ack: 'you have no reminders pending' };
             var now = clock.now();
-            var lines = list.slice(0, 10).map(function (r) { var mins = Math.max(0, Math.round((r.fireAt - now) / 60000)); return '\u2022 in ' + (mins >= 60 ? (Math.round(mins / 60) + 'h') : (mins + 'm')) + ': ' + r.text.slice(0, 60); });
-            return { ack: 'your reminders:\n' + lines.join('\n') };
+            var lines = list.slice(0, 10).map(function (r, i) { var mins = Math.max(0, Math.round((r.fireAt - now) / 60000)); return (i + 1) + '. in ' + (mins >= 60 ? (Math.round(mins / 60) + 'h') : (mins + 'm')) + ': ' + r.text.slice(0, 60); }).join('\n');
+            return { ack: 'your reminders:\n' + lines + (list.length > 10 ? '\n(showing 10 of ' + list.length + ' -- clear one with reminders clear <n>)' : '') };
           });
         } },
       { verb: 'afk',       modOnly: false, help: 'afk [reason] (mark yourself away)', handler: function (modId, c) {
@@ -3944,6 +6449,9 @@
       if (cfg.commandPrefix) arr.push(String(cfg.commandPrefix));
       if (Array.isArray(cfg.commandPrefixes)) cfg.commandPrefixes.forEach(function (p) { if (p) arr.push(String(p)); });
       if (!arr.length) arr.push('!chloe');
+      // DM-3a (carl L1): a DM has no guild context, so the operator's custom prefix is
+      // undiscoverable there — the default `!chloe` always parses in DM engines too.
+      if (cfg.isDM && !arr.some(function (p) { return String(p).toLowerCase() === '!chloe'; })) arr.push('!chloe');
       return arr;
     }
     function matchedPrefix(trimmed) {   // longest first so "!chloe" wins over a shorter "!c"
@@ -3969,11 +6477,23 @@
       var durationMs = null, reasonTokens = [];
       tokens.forEach(function (t) {
         if (/^<@!?\d+>$/.test(t)) return;
-        var dm = t.match(/^(\d+)([smhd])$/i);
-        if (dm && durationMs == null && entry.takesDuration) { durationMs = durToMs(dm[1], dm[2]); return; }
+        if (durationMs == null && entry.takesDuration) { var tdr = parseDuration(t, { units: 'smhd' }); if (tdr.ok) { durationMs = tdr.ms; return; } }
         reasonTokens.push(t);
       });
       return { cmd: entry.verb, entry: entry, targetId: targetId, durationMs: durationMs, reason: reasonTokens.join(' ').trim(), rawArgs: rawArgs, raw: raw, messageId: null };
+    }
+    // DM-3c (carl L3 analogue): an explicit `!prefix <unknown>` in a DM is a command
+    // attempt, not chat — answer loudly with DM-useful verbs instead of letting the
+    // brain freestyle. Pure: matchedPrefix + parseCommand only. Null = chat as usual.
+    function dmUnknownAck(content) {
+      var t = String(content || '').trim();
+      var hit = matchedPrefix(t);
+      if (!hit) return null;
+      if (parseCommand(t)) return null;   // known verb (bare prefix → help included)
+      var rest = t.slice(hit.length).trim().split(/\s+/)[0] || '';
+      if (!rest) return null;
+      var pfx = cfg.commandPrefix || '!chloe';
+      return 'I don\'t know "' + rest.slice(0, 40) + '" — try ' + pfx + ' help (1:1 you can also use ' + pfx + ' dm stop or ' + pfx + ' save)';
     }
     // B1 text-attachment ingestion (PURE, headless-testable). Discord messages
     // carry .attachments[] ({filename, size, url, content_type}); nothing else
@@ -4012,11 +6532,31 @@
       }).join('');
     }
     function contentWithAttach(m) { return String((m && m.content) || '') + ((m && m.attachText) ? '\n' + m.attachText : ''); }
-    function helpText() {
+    // R11: quoted-reply content. A reply's `referenced_message` carries the quoted
+    // message's content (null when deleted); automod + the judge check the reply's
+    // OWN text plus the quoted half, so a clean-looking reply can't smuggle a spam
+    // link / banned word past. Plain append (no wrapper): matchers run on raw text
+    // and the transcript already attributes the quoted line. Fail-open: any odd
+    // shape -> '' (the call sites degrade to today's contentWithAttach).
+    function quotedText(m) {
+      try {
+        var rm = m && m.referenced_message;
+        if (!rm) return '';
+        var t = String(rm.content || '');
+        if (!t.trim()) return '';
+        return t.slice(0, 2000);
+      } catch (e) { return ''; }
+    }
+    function contentWithQuoted(m) {
+      var base = contentWithAttach(m), q = quotedText(m);
+      return q ? (base + '\n' + q) : base;
+    }
+    function helpText(forMod) {
       var p = cfg.commandPrefix;
       var withHelp = COMMANDS.filter(function (c) { return c.help; });
       var mod = withHelp.filter(function (c) { return c.modOnly; }).map(function (c) { return p + ' ' + c.help; });
       var any = withHelp.filter(function (c) { return !c.modOnly; }).map(function (c) { return p + ' ' + c.help; });
+      if (forMod === false) return 'Chloe commands anyone can use: ' + any.join(' | ') + '.';
       return 'Chloe mod commands: ' + mod.join(' | ') + '. Anyone: ' + any.join(' | ') + '.';
     }
     function statusText() {
@@ -4047,12 +6587,28 @@
         return { name: fields.length > 1 ? (title + ' (' + (i + 1) + '/' + fields.length + ')') : title, value: chunk.join('\n') };
       });
     }
-    function helpEmbed() {
+    function helpEmbed(forMod) {
       var p = cfg.commandPrefix;
       var withHelp = COMMANDS.filter(function (c) { return c.help; });
       var mod = withHelp.filter(function (c) { return c.modOnly; }).map(function (c) { return '`' + p + ' ' + c.help + '`'; });
       var any = withHelp.filter(function (c) { return !c.modOnly; }).map(function (c) { return '`' + p + ' ' + c.help + '`'; });
+      if (forMod === false) return embedFor('Chloe \u2014 commands', null, helpSectionFields('Anyone', any));
       return embedFor('Chloe \u2014 commands', null, helpSectionFields('Mods', mod).concat(helpSectionFields('Anyone', any)));
+    }
+    // One-verb detail for `help <verb>`: the help line + who can run it + cooldown + live gates.
+    function helpVerbDetail(word, callerIsMod) {
+      var p = cfg.commandPrefix || '!chloe';
+      var v = String(word || '').toLowerCase();
+      var e = resolveVerb(v);
+      if (!e) return 'unknown command "' + v + '" -- try ' + p + ' help';
+      var who = e.modOnly ? 'mods-only' : 'anyone';
+      var cd = e.cooldownMs ? ('cooldown ' + Math.round(e.cooldownMs / 1000) + 's') : 'no cooldown';
+      var g = cmdGateFor(e.verb, null);
+      var gate = (!g || g.kind !== 'off') ? 'open' : ('OFF (' + p + ' cmds on ' + e.verb + ' to re-enable)');
+      var line = e.verb + ' (' + who + ', ' + cd + ', gates: ' + gate + '): ' + p + ' ' + (e.help || e.verb);
+      if (CMD_MATRIX_PROTECT.indexOf(e.verb) >= 0) line += ' [never gated]';
+      if (!callerIsMod && e.modOnly) line += ' -- mods can run this; others are ignored silently';
+      return line;
     }
     function statusEmbed() {
       return embedFor('Chloe \u2014 status', null, [
@@ -4085,14 +6641,1607 @@
       if (!dc || (!dc.time && !dc.date)) return 'I don\u2019t have the current clock right now \u2014 turn on \u201cknow the current date & time\u201d in my settings (Behavior tab) and keep the control panel open.';
       return 'my clock reading is stale (the control panel may be closed) \u2014 reopen it and try again.';
     }
-    function execCommand(modId, c) {
+    // ---- P12: command enable/disable matrix (carbot mod disable/enable/plonk/restrict rotated, SMALL) ----
+    // Per-verb gates: off (global, blocks even mods -- carbot "disabled commands aren't
+    // overridden"), channels/users (mods bypass, carbot modrole/manage parity), restrict
+    // (redirect hint to the home channel, mods bypass). cmds/help are immune (the safety
+    // valve: cmds manages the matrix). Additive over engageMode (both must allow).
+    var CMD_MATRIX_PROTECT = ['cmds', 'help'];
+    function cmdMatrixState() {
+      var m = (cfg.cmdMatrix && typeof cfg.cmdMatrix === 'object' && !Array.isArray(cfg.cmdMatrix)) ? cfg.cmdMatrix : {};
+      var out = {};
+      Object.keys(m).forEach(function (v) {
+        var e = m[v];
+        if (!e || typeof e !== 'object' || Array.isArray(e)) return;
+        function ids(a) { return (Array.isArray(a) ? a : []).filter(function (x) { return isSnowflakeId(x); }).map(String).slice(0, 200); }
+        out[String(v)] = { off: e.off === true, channels: ids(e.channels), users: ids(e.users), restrict: (isSnowflakeId(e.restrict) ? String(e.restrict) : null) };
+      });
+      return out;
+    }
+    function cmdEntryFor(verb) {
+      var st = cmdMatrixState();
+      var e = st[String(verb || '').toLowerCase()];
+      return e || { off: false, channels: [], users: [], restrict: null };
+    }
+    function cmdGateFor(verb, authorId) {
+      var v = String(verb || '').toLowerCase();
+      if (CMD_MATRIX_PROTECT.indexOf(v) >= 0) return null;
+      var e = cmdEntryFor(v);
+      if (e.off) return { kind: 'off' };
+      var mod = isMod(authorId);
+      if (e.restrict && e.restrict !== cfg.channelId && !mod) return { kind: 'restrict', channel: e.restrict };
+      if (e.channels.indexOf(cfg.channelId) >= 0 && !mod) return { kind: 'channel' };
+      if (e.users.indexOf(String(authorId == null ? '' : authorId)) >= 0 && !mod) return { kind: 'user' };
+      return null;
+    }
+    function cmdGateAck(v, g) {
+      var p = cfg.commandPrefix || '!chloe';
+      if (!g) return null;
+      if (g.kind === 'off') return v + ' is disabled -- a mod can re-enable it with ' + p + ' cmds on ' + v;
+      if (g.kind === 'restrict') return v + ' lives in <#' + g.channel + '> -- run it there';
+      if (g.kind === 'channel') return v + ' is disabled in this channel';
+      return v + ' is disabled for you';
+    }
+    function cmdWrite(verb) {
+      var v = String(verb || '').toLowerCase();
+      var e = resolveVerb(v);
+      if (!e) return { ok: false, reason: 'unknown command "' + v + '" -- try ' + (cfg.commandPrefix || '!chloe') + ' help' };
+      if (CMD_MATRIX_PROTECT.indexOf(v) >= 0) return { ok: false, reason: v + ' can never be gated (it is how commands are managed)' };
+      var st = cmdMatrixState();
+      if (!st[v]) st[v] = { off: false, channels: [], users: [], restrict: null };
+      return { ok: true, verb: v, map: st };
+    }
+    function cmdSetOff(verb, on, modId) {
+      var w = cmdWrite(verb);
+      if (!w.ok) return Promise.resolve(w);
+      w.map[w.verb].off = !!on;
+      cfg.cmdMatrix = w.map;
+      return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: on ? 'cmds-off' : 'cmds-on', reason: w.verb }).then(function () {
+        return { ok: true, value: { verb: w.verb, off: !!on } };
+      });
+    }
+    function cmdBanId(verb, id, kind, modId) {
+      var w = cmdWrite(verb);
+      if (!w.ok) return Promise.resolve(w);
+      var sid = String(id == null ? '' : id);
+      if (!isSnowflakeId(sid)) return Promise.resolve({ ok: false, reason: 'need a user or channel id (8-32 digits)' });
+      if (kind !== 'user' && kind !== 'channel') return Promise.resolve({ ok: false, reason: 'ban where? mention a @user or a #channel' });
+      var list = w.map[w.verb][kind === 'user' ? 'users' : 'channels'];
+      if (list.indexOf(sid) >= 0) return Promise.resolve({ ok: false, reason: w.verb + ' is already gated for ' + (kind === 'user' ? '<@' + sid + '>' : '<#' + sid + '>') });
+      if (list.length >= 200) return Promise.resolve({ ok: false, reason: w.verb + ' already gates 200 ' + kind + 's -- unban one first' });
+      list.push(sid);
+      cfg.cmdMatrix = w.map;
+      return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: 'cmds-ban', reason: w.verb + ' ' + kind + ' ' + sid }).then(function () {
+        return { ok: true, value: { verb: w.verb, kind: kind, id: sid } };
+      });
+    }
+    function cmdUnbanId(verb, id, modId) {
+      var w = cmdWrite(verb);
+      if (!w.ok) return Promise.resolve(w);
+      var sid = String(id == null ? '' : id);
+      var e = w.map[w.verb], found = null;
+      ['users', 'channels'].forEach(function (k) {
+        var ix = e[k].indexOf(sid);
+        if (ix >= 0) { e[k].splice(ix, 1); found = k; }
+      });
+      if (!found) return Promise.resolve({ ok: false, reason: 'no gate on ' + w.verb + ' for ' + sid });
+      cfg.cmdMatrix = w.map;
+      return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: 'cmds-unban', reason: w.verb + ' ' + sid }).then(function () {
+        return { ok: true, value: { verb: w.verb, id: sid } };
+      });
+    }
+    function cmdSetRestrict(verb, ch, modId) {
+      var w = cmdWrite(verb);
+      if (!w.ok) return Promise.resolve(w);
+      if (ch != null && !isSnowflakeId(ch)) return Promise.resolve({ ok: false, reason: 'restrict where? mention the #channel it lives in' });
+      w.map[w.verb].restrict = (ch == null) ? null : String(ch);
+      cfg.cmdMatrix = w.map;
+      return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: ch == null ? 'cmds-unrestrict' : 'cmds-restrict', reason: w.verb + (ch == null ? '' : ' -> ' + String(ch)) }).then(function () {
+        return { ok: true, value: { verb: w.verb, restrict: w.map[w.verb].restrict } };
+      });
+    }
+        // ---- R10: per-lane stall-vs-discard (cooldown verbs only) ----
+    // cfg.cmdCooldownMode {verb: 'stall'} (absent = discard = today's silent
+    // suppress). Stall stashes one invocation per verb; the poll sweep re-runs
+    // it through full execCommand gates once the cooldown clears. Only the six
+    // cooldown verbs (recap/thoughts/status/help/search/recall) can stall, and
+    // all six are read-only — so swept results never carry touched flags. No
+    // protect list: stall never denies execution, so the cmds/help lockout
+    // rationale behind CMD_MATRIX_PROTECT does not apply.
+    function cmdCooldownState() {
+      var m = (cfg.cmdCooldownMode && typeof cfg.cmdCooldownMode === 'object' && !Array.isArray(cfg.cmdCooldownMode)) ? cfg.cmdCooldownMode : {};
+      var out = {}, n = 0;
+      Object.keys(m).forEach(function (v) {
+        if (n >= 200) return;
+        if (m[v] === 'stall') { out[String(v)] = 'stall'; n++; }
+      });
+      return out;
+    }
+    function setCmdCooldownMode(verb, stall, modId) {
+      var v = String(verb || '').toLowerCase();
+      var e = resolveVerb(v);
+      if (!e) return Promise.resolve({ ok: false, reason: 'unknown command "' + v + '" -- try ' + (cfg.commandPrefix || '!chloe') + ' help' });
+      if (stall && !(e.cooldownMs > 0)) {
+        var stallable = COMMANDS.filter(function (c) { return c.cooldownMs > 0; }).map(function (c) { return c.verb; }).join(', ');
+        return Promise.resolve({ ok: false, reason: v + ' has no cooldown -- nothing to stall (stallable: ' + stallable + ')' });
+      }
+      var st = cmdCooldownState();
+      if (stall) {
+        st[v] = 'stall';
+        cfg.cmdCooldownMode = st;
+        var cd = e.cooldownMs || 0;
+        var note = cd ? ' (' + Math.round(cd / 1000) + 's)' : ' (it has no cooldown right now)';
+        return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: 'cmds-stall', reason: v }).then(function () {
+          return { ok: true, verb: v, stall: true, text: v + ' now stalls on cooldown' + note + ' instead of dropping' };
+        });
+      }
+      delete st[v];
+      cfg.cmdCooldownMode = st;
+      if (stalledCmds[v]) delete stalledCmds[v];
+      return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: 'cmds-discard', reason: v }).then(function () {
+        return { ok: true, verb: v, stall: false, text: v + ' back to dropping on cooldown' };
+      });
+    }
+    function sweepStalledCommands() {
+      var verbs = Object.keys(stalledCmds);
+      if (!verbs.length) return Promise.resolve({ swept: 0 });
+      var now = clock.now(), due = [];
+      verbs.forEach(function (v) {
+        var e = resolveVerb(v);
+        if (!e) { delete stalledCmds[v]; return; }
+        if (now - (lastCmdAt[v] || 0) >= (e.cooldownMs || 0)) due.push(v);
+      });
+      if (!due.length) return Promise.resolve({ swept: 0 });
+      var chain = Promise.resolve(), n = 0;
+      due.forEach(function (v) {
+        chain = chain.then(function () {
+          var job = stalledCmds[v];
+          delete stalledCmds[v];
+          if (!job) return;
+          return execCommand(job.modId, job.c).then(function (res) {
+            n++;
+            if (res && res.ack && typeof cfg.send === 'function') {
+              return Promise.resolve(cfg.send(cfg.channelId, res.ack)).then(function () {}, function (e) { log('[chloe.cmd] stalled ack send failed (' + ((e && e.message) || e) + ')'); });
+            }
+          }, function (e) { log('[chloe.cmd] stalled "' + v + '" failed (' + ((e && e.message) || e) + ')'); });
+        });
+      });
+      return chain.then(function () { return { swept: n }; });
+    }
+        // ---- P5: counting game (titanbot countingGameService rotated, SMALL) ----
+    // Multi-base channel counting: plain numbers advance next; a wrong number or
+    // same-user-twice resets to 1. Per-channel COUNT_KEY {next,lastBy,best,total}.
+    // cfg.counting {on, base} (off by default; base in COUNT_BASES). The ingest
+    // hook runs in processCommandsAndSelect for non-command human messages
+    // (startup batches + bot authors + suppressed users never count). The verb is
+    // public for status, mod-gated for on/off/base/reset (touched-flags persist).
+    var COUNT_KEY = 'counting:' + cfg.channelId;
+    var COUNT_BASES = [2, 8, 10, 16, 36];
+    function countingState() {
+      var c = (cfg.counting && typeof cfg.counting === 'object' && !Array.isArray(cfg.counting)) ? cfg.counting : null;
+      var base = (c && COUNT_BASES.indexOf(Number(c.base)) >= 0) ? Number(c.base) : 10;
+      return { on: !!(c && c.on), base: base };
+    }
+    function countingOn() { return countingState().on === true; }
+    function countingAlphabet(base) { return '0123456789abcdefghijklmnopqrstuvwxyz'.slice(0, base); }
+    function parseCounting(text, base) {
+      base = Number(base); if (COUNT_BASES.indexOf(base) < 0) base = 10;
+      var s = String(text == null ? '' : text).trim().toLowerCase();
+      if (!s) return userError('bad-count', { kind: 'empty' });
+      if (base === 16 && s.indexOf('0x') === 0) s = s.slice(2);
+      else if (base === 8 && s.indexOf('0o') === 0) s = s.slice(2);
+      else if (base === 2 && s.indexOf('0b') === 0) s = s.slice(2);
+      s = s.replace(/_/g, '');
+      if (!s) return userError('bad-count', { kind: 'empty' });
+      if (s.length > 12) return userError('bad-count', { kind: 'too-long' });
+      var alpha = countingAlphabet(base), v = 0;
+      for (var i = 0; i < s.length; i++) {
+        var d = alpha.indexOf(s.charAt(i));
+        if (d < 0) return userError('bad-count', { kind: 'not-base', base: base });
+        v = v * base + d;
+        if (!isFinite(v) || v > 9007199254740991) return userError('bad-count', { kind: 'too-big' });
+      }
+      return { ok: true, value: v };
+    }
+    function formatCounting(num, base) {
+      base = Number(base); if (COUNT_BASES.indexOf(base) < 0) base = 10;
+      var nn = Math.floor(Number(num)); if (!isFinite(nn) || nn < 0) nn = 0;
+      return nn.toString(base);
+    }
+    function cleanCounting(v) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+      if (v.next === undefined || v.next === null) return null;
+      var next = Math.floor(Number(v.next)); if (!isFinite(next) || next < 1 || next > 9007199254740991) next = 1;
+      var best = Math.floor(Number(v.best)); if (!isFinite(best) || best < 0) best = 0;
+      var total = Math.floor(Number(v.total)); if (!isFinite(total) || total < 0) total = 0;
+      var lastBy = (v.lastBy != null && isSnowflakeId(v.lastBy)) ? String(v.lastBy) : null;
+      return { rec: { next: next, lastBy: lastBy, best: best, total: total }, dropped: 0 };
+    }
+    function getCounting() {
+      return Promise.resolve(store.get(COUNT_KEY)).then(function (v) {
+        if (v == null) return { next: 1, lastBy: null, best: 0, total: 0 };
+        var c = cleanCounting(v);
+        if (c) return c.rec;
+        return quarantineStore(COUNT_KEY, v, 'bad root shape').then(function () { return { next: 1, lastBy: null, best: 0, total: 0 }; });
+      }, function (e) { log('[chloe.store] counting read failed, using fresh (' + ((e && e.message) || e) + ')'); return { next: 1, lastBy: null, best: 0, total: 0 }; });
+    }
+    function setCounting(rec) { return Promise.resolve(store.set(COUNT_KEY, rec)).then(function () { return rec; }); }
+    function countingAckStatus(rec) {
+      var st = countingState();
+      return 'counting is ' + (st.on ? 'ON' : 'OFF') + ' (base ' + st.base + ') -- next ' + formatCounting(rec.next, st.base) + ' (' + rec.next + ')' + (rec.best > 0 ? ', best run ' + rec.best : '') + (rec.lastBy ? ', last by <@' + rec.lastBy + '>' : ', nobody yet');
+    }
+    function setCountingOn(on, modId) {
+      var st = countingState();
+      cfg.counting = { on: !!on, base: st.base };
+      return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: on ? 'counting-on' : 'counting-off', reason: 'base ' + st.base }).then(function () {
+        return { ok: true, value: cfg.counting };
+      });
+    }
+    function setCountingBase(base, modId) {
+      base = Number(base);
+      if (COUNT_BASES.indexOf(base) < 0) return Promise.resolve({ ok: false, reason: 'base must be one of ' + COUNT_BASES.join(', ') + ' (currently ' + countingState().base + ')' });
+      var st = countingState();
+      cfg.counting = { on: st.on, base: base };
+      return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: 'counting-base', reason: 'base ' + base }).then(function () {
+        return { ok: true, value: cfg.counting };
+      });
+    }
+    function resetCounting(modId) {
+      var rec = { next: 1, lastBy: null, best: 0, total: 0 };
+      return setCounting(rec).then(function () {
+        return appendModLog({ at: clock.now(), byModId: String(modId == null ? '' : modId) || null, action: 'counting-reset', reason: 'fresh from 1' }).then(function () {
+          return { ok: true, value: rec };
+        });
+      });
+    }
+    // Pure transition: value is the parsed number the user posted.
+    function countingApply(rec, uid, value) {
+      rec = (rec && typeof rec === 'object') ? { next: rec.next, lastBy: rec.lastBy, best: rec.best, total: rec.total } : { next: 1, lastBy: null, best: 0, total: 0 };
+      if (!(rec.next >= 1)) rec.next = 1;
+      if (!(rec.best >= 0)) rec.best = 0;
+      if (!(rec.total >= 0)) rec.total = 0;
+      var id = String(uid == null ? '' : uid);
+      if (rec.lastBy && rec.lastBy === id) {
+        var run0 = rec.next - 1;
+        if (run0 > rec.best) rec.best = run0;
+        return { ok: false, rec: { next: 1, lastBy: null, best: rec.best, total: rec.total }, expected: rec.next, reason: 'no counting twice in a row' };
+      }
+      if (value !== rec.next) {
+        var run1 = rec.next - 1;
+        if (run1 > rec.best) rec.best = run1;
+        return { ok: false, rec: { next: 1, lastBy: null, best: rec.best, total: rec.total }, expected: rec.next, reason: 'wrong number' };
+      }
+      var streak = rec.next;
+      if (streak > rec.best) rec.best = streak;
+      var milestone = (streak % 25 === 0) || (streak === rec.best && streak > 0 && streak % 10 === 0);
+      return { ok: true, rec: { next: rec.next + 1, lastBy: id, best: rec.best, total: rec.total + 1 }, milestone: milestone, streak: streak };
+    }
+    // ---- P6: giveaway (titanbot giveawayService/gcreate/gend/greroll rotated, SMALL) ----
+    // Timed entry-window giveaway, command-entry only (no buttons/reactions: no
+    // component transport). Per-channel GIVEAWAY_KEY {next, active, past}. One
+    // active at a time. Durations parse locally (s/m/h/d, 10s..30d; R16 unifies
+    // all call sites later). Expiry closes lazily on any verb touch AND on the
+    // poll lane (processGiveawayExpiry posts winners via cfg.send; endsAt lives
+    // in the store so the timer survives restarts). R8-style quarantine on bad root.
+    var GIVEAWAY_KEY = 'giveaway:' + cfg.channelId;
+    var GIVEAWAY_MIN_MS = 10000, GIVEAWAY_MAX_MS = 30 * 86400000;
+    var GIVEAWAY_PAST_MAX = 5, GIVEAWAY_MAX_ENTRANTS = 1000;
+    function parseGiveawayDur(tok) {
+      var r = parseDuration(tok, { units: 'smhd', minMs: GIVEAWAY_MIN_MS, maxMs: GIVEAWAY_MAX_MS });
+      if (!r.ok) return r.oob ? -1 : null;
+      return r.ms;
+    }
+    function cleanGiveawayEntry(e) {
+      if (!e || typeof e !== 'object') return null;
+      if (!isSnowflakeId(e.id)) return null;
+      return { id: String(e.id), name: String(e.name || 'someone').slice(0, 32), at: (typeof e.at === 'number' && isFinite(e.at)) ? e.at : 0 };
+    }
+    function cleanGiveaway(v) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+      if (v.active === undefined && v.past === undefined && v.next === undefined) return null;
+      var dropped = 0;
+      var next = Math.floor(Number(v.next)); if (!isFinite(next) || next < 1) next = 1;
+      var active = null;
+      if (v.active != null) {
+        var a = v.active;
+        var endsAt = Number(a.endsAt);
+        var win = Math.floor(Number(a.winners));
+        if (a && typeof a === 'object' && typeof a.prize === 'string' && isFinite(endsAt) && endsAt > 0) {
+          var ents = Array.isArray(a.entrants) ? a.entrants : [];
+          var clean = [];
+          ents.forEach(function (e) { var c = cleanGiveawayEntry(e); if (c) { if (clean.length < GIVEAWAY_MAX_ENTRANTS) clean.push(c); } else dropped++; });
+          active = { id: String(a.id || ('g' + next)), prize: a.prize.slice(0, 200), endsAt: endsAt,
+            winners: (isFinite(win) && win >= 1 && win <= 20) ? win : 1,
+            entrants: clean, by: String(a.by || ''), at: (typeof a.at === 'number' && isFinite(a.at)) ? a.at : 0 };
+        } else dropped++;
+      }
+      var past = [];
+      (Array.isArray(v.past) ? v.past : []).slice(0, GIVEAWAY_PAST_MAX).forEach(function (p) {
+        if (p && typeof p === 'object' && typeof p.prize === 'string') past.push(p);
+        else dropped++;
+      });
+      return { rec: { next: next, active: active, past: past }, dropped: dropped };
+    }
+    function getGiveaway() {
+      return Promise.resolve(store.get(GIVEAWAY_KEY)).then(function (v) {
+        if (v == null) return { next: 1, active: null, past: [] };
+        var c = cleanGiveaway(v);
+        if (c) {
+          if (c.dropped) log('[chloe.store] giveaway: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies'));
+          return c.rec;
+        }
+        return quarantineStore(GIVEAWAY_KEY, v, 'bad root shape').then(function () { return { next: 1, active: null, past: [] }; });
+      }, function (e) { log('[chloe.store] giveaway read failed, using fresh (' + ((e && e.message) || e) + ')'); return { next: 1, active: null, past: [] }; });
+    }
+    function setGiveaway(rec) { return Promise.resolve(store.set(GIVEAWAY_KEY, rec)).then(function () { return rec; }); }
+    function giveawayStatusAck(rec) {
+      var pfx = cfg.commandPrefix || '!chloe';
+      if (rec.active) {
+        var left = rec.active.endsAt - clock.now();
+        var when = left > 0 ? ('ends in ' + humanGap(left)) : 'ending now';
+        return 'GIVEAWAY: ' + rec.active.prize + ' -- ' + when + ' (' + rec.active.entrants.length + ' entrant' + (rec.active.entrants.length === 1 ? '' : 's') + '). Enter with ' + pfx + ' giveaway enter';
+      }
+      var line = 'no giveaway running -- a mod can start one with ' + pfx + ' giveaway <10s..30d> <prize>';
+      if (rec.past.length && rec.past[0].winners && rec.past[0].winners.length) {
+        line += '\nlast: ' + rec.past[0].prize + ' → ' + rec.past[0].winners.map(function (w) { return w.name || ('<@' + w.id + '>'); }).join(', ');
+      }
+      return line;
+    }
+    function createGiveaway(durTok, prize, byId, byName) {
+      var ms = parseGiveawayDur(durTok);
+      if (ms === null) return Promise.resolve({ ok: false, reason: 'usage: giveaway <duration> <prize> (e.g. giveaway 10m nitro; 10s..30d)' });
+      if (ms === -1) return Promise.resolve({ ok: false, reason: 'duration must be 10s..30d' });
+      var pz = String(prize || '').trim().slice(0, 200);
+      if (!pz) return Promise.resolve({ ok: false, reason: 'name the prize: giveaway <duration> <prize>' });
+      return sweepGiveaway(clock.now(), Math.random).then(function () {
+        return getGiveaway().then(function (r) {
+          if (r.active) return { ok: false, reason: 'a giveaway is already running (' + r.active.prize + ') -- end it first' };
+          var rec = { next: r.next + 1, active: { id: 'g' + r.next, prize: pz, endsAt: clock.now() + ms, winners: 1, entrants: [], by: String(byId || ''), at: clock.now() }, past: r.past };
+          return setGiveaway(rec).then(function () {
+            return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'giveaway-create', reason: pz + ' (' + durTok + ')' }).then(function () {
+              log('[chloe.giveaway] created ' + rec.active.id + ' (' + pz + ')');
+              return { ok: true, value: rec };
+            });
+          });
+        });
+      });
+    }
+    function enterGiveaway(uid, name) {
+      var id = String(uid == null ? '' : uid);
+      if (!isSnowflakeId(id)) return Promise.resolve({ ok: false, reason: 'no user id' });
+      return sweepGiveaway(clock.now(), Math.random).then(function () {
+        return getGiveaway().then(function (r) {
+          if (!r.active) return { ok: false, reason: 'no giveaway running -- a mod can start one' };
+          if (r.active.entrants.some(function (e) { return e.id === id; })) return { ok: false, reason: 'you are already in (' + r.active.prize + ')' };
+          if (r.active.entrants.length >= GIVEAWAY_MAX_ENTRANTS) return { ok: false, reason: 'this giveaway is full' };
+          r.active.entrants.push({ id: id, name: String(name || 'someone').slice(0, 32), at: clock.now() });
+          return setGiveaway(r).then(function () {
+            return { ok: true, value: { count: r.active.entrants.length } };
+          });
+        });
+      });
+    }
+    // Pure draw: n random distinct entrants (rand injectable for tests).
+    function drawWinners(entrants, n, rand) {
+      var pool = (Array.isArray(entrants) ? entrants : []).slice();
+      n = Math.floor(Number(n)); if (!isFinite(n) || n < 1) n = 1;
+      var rnd = (typeof rand === 'function') ? rand : Math.random;
+      var out = [];
+      while (pool.length && out.length < n) {
+        var ix = Math.floor(rnd() * pool.length);
+        if (!(ix >= 0 && ix < pool.length)) ix = 0;
+        out.push(pool.splice(ix, 1)[0]);
+      }
+      return out;
+    }
+    function closeGiveaway(byId, reason, rand, count) {
+      return getGiveaway().then(function (r) {
+        if (!r.active) return { ok: false, reason: 'no giveaway running' };
+        var a = r.active;
+        var winners = drawWinners(a.entrants, count || a.winners, rand);
+        var record = { id: a.id, prize: a.prize, winners: winners.map(function (w) { return { id: w.id, name: w.name }; }),
+          entrants: a.entrants.slice(), entrantCount: a.entrants.length, endedAt: clock.now(), reason: String(reason || 'ended'), by: String(byId == null ? '' : byId) || null };
+        r.active = null;
+        r.past.unshift(record);
+        r.past = r.past.slice(0, GIVEAWAY_PAST_MAX);
+        return setGiveaway(r).then(function () {
+          return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'giveaway-draw', reason: a.prize + ' → ' + (winners.length ? winners.map(function (w) { return w.name || w.id; }).join(', ') : 'no entrants') }).then(function () {
+            log('[chloe.giveaway] closed ' + a.id + ' (' + a.prize + ', ' + winners.length + ' winner(s))');
+            return { ok: true, winners: winners, record: record };
+          });
+        });
+      });
+    }
+    function rerollGiveaway(n, byId, rand) {
+      n = Math.floor(Number(n)); if (!isFinite(n) || n < 1) n = 1; if (n > 20) n = 20;
+      return getGiveaway().then(function (r) {
+        var pool = r.active ? r.active.entrants : ((r.past[0] && r.past[0].entrants) || []);
+        if (!pool.length) return { ok: false, reason: 'nobody to draw from yet' };
+        var winners = drawWinners(pool, n, rand);
+        return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'giveaway-reroll', reason: '→ ' + winners.map(function (w) { return w.name || w.id; }).join(', ') }).then(function () {
+          return { ok: true, winners: winners };
+        });
+      });
+    }
+    function cancelGiveaway(byId) {
+      return getGiveaway().then(function (r) {
+        if (!r.active) return { ok: false, reason: 'no giveaway running' };
+        var a = r.active;
+        r.active = null;
+        r.past.unshift({ id: a.id, prize: a.prize, winners: [], entrants: a.entrants.slice(), entrantCount: a.entrants.length, endedAt: clock.now(), reason: 'cancelled', by: String(byId == null ? '' : byId) || null });
+        r.past = r.past.slice(0, GIVEAWAY_PAST_MAX);
+        return setGiveaway(r).then(function () {
+          return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'giveaway-cancel', reason: a.prize }).then(function () {
+            return { ok: true, value: r };
+          });
+        });
+      });
+    }
+    // Lazy expiry: closes an overdue active giveaway (draws + records). Called
+    // by every verb touch and by the poll lane. Never throws.
+    function sweepGiveaway(now, rand) {
+      return getGiveaway().then(function (r) {
+        if (!r.active || r.active.endsAt > now) return null;
+        return closeGiveaway(null, 'ended', rand).then(function (res) {
+          if (!res.ok) return null;
+          return { closed: true, prize: res.record.prize, winners: res.winners, record: res.record };
+        });
+      }, function () { return null; });
+    }
+    // Poll-lane expiry: posts winners to the channel when a giveaway lapses
+    // with nobody typing a verb. Front-end only, fail-swallow (never breaks a poll).
+    function processGiveawayExpiry() {
+      if (typeof cfg.send !== 'function') return Promise.resolve(null);
+      return sweepGiveaway(clock.now(), Math.random).then(function (sw) {
+        if (!sw) return null;
+        var text = 'GIVEAWAY over: ' + sw.prize + ' → ' + (sw.winners.length ? sw.winners.map(function (w) { return '<@' + w.id + '>'; }).join(', ') + ' won! 🎉' : 'no entrants — prize unclaimed');
+        return Promise.resolve(cfg.send(cfg.channelId, text)).then(function () {
+          log('[chloe.giveaway] expiry posted for ' + sw.prize);
+          return { fired: true, prize: sw.prize, winners: sw.winners.length };
+        }, function (e) { log('[chloe.giveaway] expiry send failed (' + ((e && e.message) || e) + ')'); return null; });
+      }, function () { return null; });
+    }
+    // ---- G2: Quiplash as a Discord chat verb (airlock Quiplash rotated, SMALL) ----
+    // One round per channel: mod starts with a prompt (random QUIP_PROMPTS when
+    // omitted) → anyone answers via verb (one each, 80-char cap, 9-answer cap so
+    // the ballot fits the number reactions) → optional Chloe seat (quip ai:
+    // cfg.quipFn brain call, MOCK_QUIP fallback) → mod opens voting (answers
+    // embed + seeded number reactions, R1-poll pattern) → mod closes, tally via
+    // fetchMessage minus own seed → winner/tie + past record. Auto-expiry on the
+    // poll lane (24h per phase). R8-style quarantine on bad root. No cfg key
+    // (chat store like giveaway/polls — no touched fan-out, verb-only panel).
+    var QUIP_KEY = 'quip:' + cfg.channelId;
+    var QUIP_PROMPTS = [
+      "The worst possible name for a cruise ship", "A terrible theme for a kid's birthday party",
+      "A rejected flavor of toothpaste", "The real reason the Wi-Fi is down",
+      "Something you should never say in a job interview", "A superpower that sounds cool but is useless",
+      "The worst thing to find in your takeout", "A bad name for a pet goldfish",
+      "An unexpected item on a fancy restaurant menu", "A terrible slogan for a funeral home",
+      "The wrong way to answer the office phone", "What aliens will think when they find Earth",
+      "A rejected Olympic sport", "The last thing you want to hear from your pilot"
+    ];
+    var MOCK_QUIP = ["a mild panic attack, but catered", "my ex's browser history", "surprisingly, tax law", "the sound a cat makes at 3am", "aggressive jazz", "a haunted vending machine", "the group chat going silent", "emotional damage, lightly salted", "a raccoon with a clipboard", "forbidden soup"];
+    var QUIP_PAST_MAX = 5, QUIP_MAX_ANSWERS = 9, QUIP_ANSWER_MAX = 80, QUIP_PHASE_MS = 86400000;
+    function cleanQuipAnswer(a) {
+      if (!a || typeof a !== 'object') return null;
+      if (!isSnowflakeId(a.id) && a.id !== 'CHLOE') return null;
+      if (typeof a.text !== 'string' || !a.text.trim()) return null;
+      return { id: String(a.id), name: String(a.name || 'someone').slice(0, 32), text: a.text.trim().slice(0, QUIP_ANSWER_MAX), ai: a.ai === true };
+    }
+    function cleanQuip(v) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+      if (v.active === undefined && v.past === undefined && v.next === undefined) return null;
+      var dropped = 0;
+      var next = Math.floor(Number(v.next)); if (!isFinite(next) || next < 1) next = 1;
+      var active = null;
+      if (v.active != null) {
+        var a = v.active;
+        if (a && typeof a === 'object' && typeof a.prompt === 'string' && a.prompt && (a.phase === 'collecting' || a.phase === 'voting')) {
+          var ans = [];
+          (Array.isArray(a.answers) ? a.answers : []).forEach(function (e) { var c = cleanQuipAnswer(e); if (c) { if (ans.length < QUIP_MAX_ANSWERS) ans.push(c); } else dropped++; });
+          active = { id: String(a.id || ('q' + next)), prompt: a.prompt.slice(0, 200), answers: ans,
+            phase: a.phase, ballotMessageId: (a.ballotMessageId != null ? String(a.ballotMessageId) : null),
+            endsAt: (isFinite(Number(a.endsAt)) ? Number(a.endsAt) : 0),
+            by: String(a.by || ''), at: (typeof a.at === 'number' && isFinite(a.at)) ? a.at : 0 };
+        } else dropped++;
+      }
+      var past = [];
+      (Array.isArray(v.past) ? v.past : []).slice(0, QUIP_PAST_MAX).forEach(function (p) {
+        if (p && typeof p === 'object' && typeof p.prompt === 'string') past.push(p);
+        else dropped++;
+      });
+      return { rec: { next: next, active: active, past: past }, dropped: dropped };
+    }
+    function getQuip() {
+      return Promise.resolve(store.get(QUIP_KEY)).then(function (v) {
+        if (v == null) return { next: 1, active: null, past: [] };
+        var c = cleanQuip(v);
+        if (c) {
+          if (c.dropped) log('[chloe.store] quip: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies'));
+          return c.rec;
+        }
+        return quarantineStore(QUIP_KEY, v, 'bad root shape').then(function () { return { next: 1, active: null, past: [] }; });
+      }, function (e) { log('[chloe.store] quip read failed, using fresh (' + ((e && e.message) || e) + ')'); return { next: 1, active: null, past: [] }; });
+    }
+    function setQuip(rec) { return Promise.resolve(store.set(QUIP_KEY, rec)).then(function () { return rec; }); }
+    function quipStatusAck(rec) {
+      var pfx = cfg.commandPrefix || '!chloe';
+      if (rec.active) {
+        var left = rec.active.endsAt - clock.now();
+        var when = left > 0 ? ('open for ' + humanGap(left)) : 'closing now';
+        var head = 'QUIP ' + rec.active.id + ': \u201c' + rec.active.prompt + '\u201d (' + rec.active.phase + ', ' + when + ')';
+        if (rec.active.phase === 'collecting') return head + ' -- answer with ' + pfx + ' quip answer <text>' + (rec.active.answers.length ? ' (' + rec.active.answers.length + ' in)' : '');
+        return head + ' -- vote by reacting to the ballot';
+      }
+      var line = 'no quip running -- a mod can start one with ' + pfx + ' quip start [prompt]';
+      if (rec.past.length && rec.past[0]) line += '\nlast: \u201c' + rec.past[0].prompt + '\u201d \u2192 ' + rec.past[0].result;
+      return line;
+    }
+    function quipStart(prompt, byId) {
+      var pz = String(prompt == null ? '' : prompt).trim().slice(0, 200);
+      return sweepQuip(clock.now()).then(function () {
+        return getQuip().then(function (r) {
+          if (r.active) return { ok: false, reason: 'a quip is already running (' + r.active.prompt.slice(0, 60) + ') -- close it first' };
+          if (!pz) pz = QUIP_PROMPTS[Math.floor(Math.random() * QUIP_PROMPTS.length)];
+          var rec = { next: r.next + 1, active: { id: 'q' + r.next, prompt: pz, answers: [], phase: 'collecting', ballotMessageId: null, endsAt: clock.now() + QUIP_PHASE_MS, by: String(byId == null ? '' : byId) || null, at: clock.now() }, past: r.past };
+          return setQuip(rec).then(function () {
+            return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'quip-start', reason: pz }).then(function () {
+              log('[chloe.quip] started ' + rec.active.id + ' (' + pz.slice(0, 60) + ')');
+              return { ok: true, value: rec };
+            });
+          });
+        });
+      });
+    }
+    function quipAnswer(uid, name, text) {
+      var id = String(uid == null ? '' : uid);
+      if (!isSnowflakeId(id)) return Promise.resolve({ ok: false, reason: 'no user id' });
+      var t = neutralizePings(String(text == null ? '' : text).trim()).slice(0, QUIP_ANSWER_MAX);
+      if (!t) return Promise.resolve({ ok: false, reason: 'write an answer: quip answer <text>' });
+      return sweepQuip(clock.now()).then(function () {
+        return getQuip().then(function (r) {
+          if (!r.active || r.active.phase !== 'collecting') return { ok: false, reason: 'no quip collecting answers right now' };
+          if (r.active.answers.some(function (e) { return e.id === id; })) return { ok: false, reason: 'you already answered this one' };
+          if (r.active.answers.length >= QUIP_MAX_ANSWERS) return { ok: false, reason: 'the ballot is full (' + QUIP_MAX_ANSWERS + ')' };
+          r.active.answers.push({ id: id, name: String(name || 'someone').slice(0, 32), text: t, ai: false });
+          return setQuip(r).then(function () { return { ok: true, value: { count: r.active.answers.length } }; });
+        });
+      });
+    }
+    function quipAi(byId) {
+      return sweepQuip(clock.now()).then(function () {
+        return getQuip().then(function (r) {
+          if (!r.active || r.active.phase !== 'collecting') return { ok: false, reason: 'no quip collecting answers right now' };
+          if (r.active.answers.some(function (e) { return e.ai; })) return { ok: false, reason: 'Chloe is already in' };
+          if (r.active.answers.length >= QUIP_MAX_ANSWERS) return { ok: false, reason: 'the ballot is full (' + QUIP_MAX_ANSWERS + ')' };
+          var gen = (typeof cfg.quipFn === 'function')
+            ? Promise.resolve().then(function () { return cfg.quipFn({ prompt: r.active.prompt }); }).then(function (res) {
+                var v = res && res.ok ? String(res.value || '').trim() : '';
+                return v || null;
+              }, function (e) { log('[chloe.quip] brain failed, using a house line (' + ((e && e.message) || e) + ')'); return null; })
+            : Promise.resolve(null);
+          return gen.then(function (line) {
+            var t = String(line || MOCK_QUIP[Math.floor(Math.random() * MOCK_QUIP.length)]).trim().slice(0, QUIP_ANSWER_MAX) || 'forbidden soup';
+            r.active.answers.push({ id: 'CHLOE', name: 'Chloe', text: t, ai: true });
+            return setQuip(r).then(function () {
+              log('[chloe.quip] Chloe answered ' + r.active.id);
+              return { ok: true, value: { count: r.active.answers.length } };
+            });
+          });
+        });
+      });
+    }
+    function quipVote(byId) {
+      return sweepQuip(clock.now()).then(function () {
+        return getQuip().then(function (r) {
+          if (!r.active || r.active.phase !== 'collecting') return { ok: false, reason: 'no quip collecting answers right now' };
+          if (r.active.answers.length < 2) return { ok: false, reason: 'need at least 2 answers to open voting (' + r.active.answers.length + ' in)' };
+          if (typeof cfg.sendEmbed !== 'function' || typeof cfg.react !== 'function') return { ok: false, reason: 'quips need embed + reaction support' };
+          var lines = r.active.answers.map(function (a, i) { return POLL_NUMS[i] + '  ' + a.text; }).join('\n');
+          var embed = embedFor('\ud83e\udd23 QUIP: ' + r.active.prompt, lines + '\n\nvote for the funniest -- not your own. results on close');
+          return Promise.resolve(cfg.sendEmbed(cfg.channelId, embed)).then(function (posted) {
+            var mid = posted && posted.id ? String(posted.id) : null;
+            if (!mid) return { ok: false, reason: 'could not post the ballot' };
+            var seed = Promise.resolve();
+            r.active.answers.forEach(function (_, i) { seed = seed.then(function () { return Promise.resolve(cfg.react(cfg.channelId, mid, POLL_NUMS[i])).catch(function () {}); }); });
+            return seed.then(function () {
+              r.active.phase = 'voting';
+              r.active.ballotMessageId = mid;
+              r.active.endsAt = clock.now() + QUIP_PHASE_MS;
+              return setQuip(r).then(function () {
+                log('[chloe.quip] voting opened for ' + r.active.id);
+                return { ok: true, value: r };
+              });
+            });
+          });
+        });
+      });
+    }
+    function quipClose(byId, why) {
+      return getQuip().then(function (r) {
+        if (!r.active || r.active.phase !== 'voting') return { ok: false, reason: 'no quip vote to close' };
+        if (typeof cfg.fetchMessage !== 'function') return { ok: false, reason: 'quip closed (no tally available -- message fetch unsupported)' };
+        var a = r.active;
+        return Promise.resolve(cfg.fetchMessage(a.ballotMessageId)).then(function (msg) {
+          var counts = a.answers.map(function (ans, i) {
+            var x = ((msg && msg.reactions) || []).filter(function (rx) { return rx && rx.emoji && rx.emoji.name === POLL_NUMS[i]; })[0];
+            var c = x ? (x.count || 0) - (x.me ? 1 : 0) : 0;
+            return { text: ans.text, name: ans.name, votes: Math.max(0, c) };
+          });
+          counts.sort(function (x, y) { return y.votes - x.votes; });
+          var total = counts.reduce(function (s, c) { return s + c.votes; }, 0);
+          var tied = total > 0 && counts.length > 1 && counts[0].votes === counts[1].votes;
+          var head = total === 0 ? 'no votes were cast' : (tied ? 'it\u2019s a tie' : '\u201c' + counts[0].text + '\u201d wins');
+          var linesOut = counts.map(function (c) { return c.votes + ' \u2014 ' + c.text + ' (' + c.name + ')'; }).join('\n');
+          var result = head + (total ? ' [' + total + ' vote' + (total === 1 ? '' : 's') + ']' : '');
+          r.active = null;
+          r.past.unshift({ id: a.id, prompt: a.prompt, answers: a.answers.slice(), winner: (tied || !total) ? null : counts[0], result: result, endedAt: clock.now(), reason: String(why || 'closed'), by: String(byId == null ? '' : byId) || null });
+          r.past = r.past.slice(0, QUIP_PAST_MAX);
+          return setQuip(r).then(function () {
+            return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'quip-close', reason: a.prompt.slice(0, 120) + ' \u2192 ' + result.slice(0, 120) }).then(function () {
+              log('[chloe.quip] closed ' + a.id + ' (' + total + ' vote(s))');
+              return { ok: true, winners: tied ? counts.filter(function (c) { return c.votes === counts[0].votes; }) : counts.slice(0, 1), tied: tied, total: total, result: result,
+                embed: embedFor('\ud83e\udd23 results \u2014 ' + a.prompt, head + '\n\n' + linesOut) };
+            });
+          });
+        }, function () { return { ok: false, reason: 'quip closed, but I could not fetch the ballot to tally it' }; });
+      });
+    }
+    // Lazy expiry: cancels a stale collecting round, tallies a stale vote. Called
+    // by every verb touch and by the poll lane. Never throws.
+    function sweepQuip(now) {
+      return getQuip().then(function (r) {
+        if (!r.active || r.active.endsAt > now) return null;
+        if (r.active.phase !== 'voting') {
+          var a = r.active;
+          r.active = null;
+          return setQuip(r).then(function () {
+            log('[chloe.quip] expired collecting ' + a.id + ' (cancelled)');
+            return { cancelled: true, id: a.id };
+          });
+        }
+        var qid = r.active.id, qp = r.active.prompt;
+        return quipClose(null, 'auto-close').then(function (res) {
+          if (!res.ok) return null;
+          return { tallied: true, id: qid, prompt: qp, winners: res.winners, result: res.result, embed: res.embed };
+        });
+      }, function () { return null; });
+    }
+    // Poll-lane expiry: cancels stale collecting rounds, posts results for stale
+    // votes when nobody is typing verbs. Front-end only, fail-swallow.
+    function processQuipExpiry() {
+      if (typeof cfg.send !== 'function') return Promise.resolve(null);
+      return sweepQuip(clock.now()).then(function (sw) {
+        if (!sw) return null;
+        if (sw.cancelled) {
+          return Promise.resolve(cfg.send(cfg.channelId, 'QUIP ' + sw.id + ' fizzled -- not enough answers in time')).then(function () {
+            log('[chloe.quip] expiry cancelled ' + sw.id);
+            return { fired: true, id: sw.id, cancelled: true };
+          }, function (e) { log('[chloe.quip] expiry send failed (' + ((e && e.message) || e) + ')'); return null; });
+        }
+        return Promise.resolve(cfg.send(cfg.channelId, 'QUIP over: \u201c' + sw.prompt + '\u201d \u2192 ' + sw.result)).then(function () {
+          log('[chloe.quip] expiry posted for ' + sw.id);
+          return { fired: true, id: sw.id, winners: (sw.winners || []).length };
+        }, function (e) { log('[chloe.quip] expiry send failed (' + ((e && e.message) || e) + ')'); return null; });
+      }, function () { return null; });
+    }
+    // ---- G3: Blather Round as a Discord chat verb (airlock Blather rotated, SMALL) ----
+    // One round per channel: mod starts (blather start [@user|chloe], default
+    // Chloe) → secret dealt (a human describer gets it by DM via the save→DM
+    // pipeline, fail-closed; Chloe describes immediately via brain) → the
+    // describer posts the clue (blather describe, 200-char cap; auto when
+    // Chloe) → numbered board posted as text → everyone else guesses by command
+    // (blather guess <n|phrase>, authenticated ids, one each) → mod closes with
+    // results (secret, correct names, describer score) + past record.
+    // Auto-expiry on the poll lane (24h per phase). R8-style quarantine. No cfg
+    // key (chat store like giveaway/polls/quip — no touched fan-out, verb-only
+    // panel). The secret is NEVER in any ack/embed/log — only the DM body.
+    var BLATHER_KEY = 'blather:' + cfg.channelId;
+    var BLATHER_SETS = [
+      { theme: "Movies", items: ["The Lion King", "Jurassic Park", "Finding Nemo", "The Matrix", "Toy Story", "Jaws"] },
+      { theme: "Foods", items: ["Pineapple Pizza", "Spicy Ramen", "Chocolate Cake", "Fish and Chips", "Caesar Salad", "Breakfast Burrito"] },
+      { theme: "Places", items: ["The Moon", "A Haunted House", "Times Square", "The Deep Ocean", "A Desert Island", "Grandma's Attic"] },
+      { theme: "Animals", items: ["Platypus", "Hermit Crab", "Peacock", "Sloth", "Octopus", "Honey Badger"] }
+    ];
+    var BLATHER_HOUSE = "it's a well-known one \u2014 plain and familiar";
+    var BLATHER_PAST_MAX = 5, BLATHER_CLUE_MAX = 200, BLATHER_PHASE_MS = 86400000;
+    function cleanBlatherGuess(g) {
+      if (!g || typeof g !== 'object') return null;
+      if (!isSnowflakeId(g.id)) return null;
+      if (typeof g.pick !== 'string' || !g.pick) return null;
+      return { id: String(g.id), name: String(g.name || 'someone').slice(0, 32), pick: g.pick.slice(0, 80) };
+    }
+    function cleanBlather(v) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+      if (v.active === undefined && v.past === undefined && v.next === undefined) return null;
+      var dropped = 0;
+      var next = Math.floor(Number(v.next)); if (!isFinite(next) || next < 1) next = 1;
+      var active = null;
+      if (v.active != null) {
+        var a = v.active;
+        if (a && typeof a === 'object' && typeof a.theme === 'string' && Array.isArray(a.items) && a.items.length >= 2 && typeof a.secret === 'string' && a.secret && (a.phase === 'describing' || a.phase === 'guessing') && a.describer && typeof a.describer === 'object') {
+          var gs = [];
+          (Array.isArray(a.guesses) ? a.guesses : []).forEach(function (e) { var c = cleanBlatherGuess(e); if (c) gs.push(c); else dropped++; });
+          active = { id: String(a.id || ('b' + next)), theme: a.theme.slice(0, 40), items: a.items.filter(function (x) { return typeof x === 'string'; }).slice(0, 12),
+            secret: a.secret.slice(0, 80), describer: { id: String(a.describer.id || ''), name: String(a.describer.name || 'someone').slice(0, 32), ai: a.describer.ai === true },
+            clue: String(a.clue || '').slice(0, BLATHER_CLUE_MAX), guesses: gs, phase: a.phase,
+            endsAt: (isFinite(Number(a.endsAt)) ? Number(a.endsAt) : 0),
+            by: String(a.by || ''), at: (typeof a.at === 'number' && isFinite(a.at)) ? a.at : 0 };
+        } else dropped++;
+      }
+      var past = [];
+      (Array.isArray(v.past) ? v.past : []).slice(0, BLATHER_PAST_MAX).forEach(function (p) {
+        if (p && typeof p === 'object' && typeof p.secret === 'string') past.push(p);
+        else dropped++;
+      });
+      return { rec: { next: next, active: active, past: past }, dropped: dropped };
+    }
+    function getBlather() {
+      return Promise.resolve(store.get(BLATHER_KEY)).then(function (v) {
+        if (v == null) return { next: 1, active: null, past: [] };
+        var c = cleanBlather(v);
+        if (c) {
+          if (c.dropped) log('[chloe.store] blather: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies'));
+          return c.rec;
+        }
+        return quarantineStore(BLATHER_KEY, v, 'bad root shape').then(function () { return { next: 1, active: null, past: [] }; });
+      }, function (e) { log('[chloe.store] blather read failed, using fresh (' + ((e && e.message) || e) + ')'); return { next: 1, active: null, past: [] }; });
+    }
+    function setBlather(rec) { return Promise.resolve(store.set(BLATHER_KEY, rec)).then(function () { return rec; }); }
+    function blatherBoardText(a) {
+      return 'guess the ' + a.theme + ' phrase:\n' + a.items.map(function (it, i) { return (i + 1) + '.  ' + it; }).join('\n');
+    }
+    function blatherStatusAck(rec) {
+      var pfx = cfg.commandPrefix || '!chloe';
+      if (rec.active) {
+        var left = rec.active.endsAt - clock.now();
+        var when = left > 0 ? ('open for ' + humanGap(left)) : 'closing now';
+        var head = 'BLATHER ' + rec.active.id + ' (' + rec.active.phase + ', ' + when + ')';
+        if (rec.active.phase === 'describing') return head + ' -- ' + rec.active.describer.name + ' is describing a secret ' + rec.active.theme + ' phrase';
+        return head + ' -- ' + rec.active.describer.name + ' says: \u201c' + rec.active.clue + '\u201d -- guess with ' + pfx + ' blather guess <n|phrase>';
+      }
+      var line = 'no blather running -- a mod can start one with ' + pfx + ' blather start [@user|chloe]';
+      if (rec.past.length && rec.past[0]) line += '\nlast: it was \u201c' + rec.past[0].secret + '\u201d \u2192 ' + rec.past[0].result;
+      return line;
+    }
+    function blatherStart(arg, byId) {
+      var tok = String(arg == null ? '' : arg).trim();
+      return sweepBlather(clock.now()).then(function () {
+        return getBlather().then(function (r) {
+          if (r.active) return { ok: false, reason: 'a blather is already running -- close it first' };
+          var set = BLATHER_SETS[Math.floor(Math.random() * BLATHER_SETS.length)];
+          var secret = set.items[Math.floor(Math.random() * set.items.length)];
+          var rec = { next: r.next + 1, active: { id: 'b' + r.next, theme: set.theme, items: set.items.slice(), secret: secret, describer: null, clue: '', guesses: [], phase: 'describing', endsAt: clock.now() + BLATHER_PHASE_MS, by: String(byId == null ? '' : byId) || null, at: clock.now() }, past: r.past };
+          if (!tok || /^chloe$/i.test(tok)) {
+            rec.active.describer = { id: 'CHLOE', name: 'Chloe', ai: true };
+            return blatherChloeClue(rec.active).then(function (clue) {
+              rec.active.clue = clue;
+              rec.active.phase = 'guessing';
+              rec.active.endsAt = clock.now() + BLATHER_PHASE_MS;
+              return setBlather(rec).then(function () {
+                return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'blather-start', reason: rec.active.theme + ' (Chloe describes)' }).then(function () {
+                  log('[chloe.blather] started ' + rec.active.id + ' (Chloe describes)');
+                  return { ok: true, value: { rec: rec } };
+                });
+              });
+            });
+          }
+          var dm = tok.match(/(\d{8,32})/);
+          var did = dm ? dm[1] : null;
+          if (!did || !isSnowflakeId(did)) return { ok: false, reason: 'name a describer: blather start [@user|chloe]' };
+          rec.active.describer = { id: did, name: 'player', ai: false };
+          var ackText = 'BLATHER ' + rec.active.id + ': <@' + did + '> is describing a secret ' + set.theme + ' phrase -- check your DMs for the secret, then ' + (cfg.commandPrefix || '!chloe') + ' blather describe <your clue>';
+          var dmBody = 'BLATHER ' + rec.active.id + ': you describe this ' + set.theme + ' phrase (do NOT say it or any word in it): ' + secret + '. Reply in-channel with blather describe <your clue in plain words>.';
+          return setBlather(rec).then(function () {
+            return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'blather-start', reason: rec.active.theme + ' (describer ' + did + ')' }).then(function () {
+              log('[chloe.blather] started ' + rec.active.id + ' (describer ' + did + ')');
+              return { ok: true, value: { rec: rec, dmTo: did, dmBody: dmBody, ackText: ackText } };
+            });
+          });
+        });
+      });
+    }
+    // Chloe's description (shared by start-with-Chloe and the ai takeover).
+    function blatherChloeClue(a) {
+      var gen = (typeof cfg.blatherFn === 'function')
+        ? Promise.resolve().then(function () { return cfg.blatherFn({ theme: a.theme, secret: a.secret }); }).then(function (res) {
+            var v = res && res.ok ? String(res.value || '').trim() : '';
+            return v || null;
+          }, function (e) { log('[chloe.blather] brain failed, using the house line (' + ((e && e.message) || e) + ')'); return null; })
+        : Promise.resolve(null);
+      return gen.then(function (line) {
+        return String(line || BLATHER_HOUSE).trim().slice(0, BLATHER_CLUE_MAX) || BLATHER_HOUSE;
+      });
+    }
+    function blatherDescribe(uid, name, text) {
+      var id = String(uid == null ? '' : uid);
+      var t = neutralizePings(String(text == null ? '' : text).trim()).slice(0, BLATHER_CLUE_MAX);
+      if (!t) return Promise.resolve({ ok: false, reason: 'describe it in plain words: blather describe <your clue>' });
+      return sweepBlather(clock.now()).then(function () {
+        return getBlather().then(function (r) {
+          if (!r.active || r.active.phase !== 'describing') return { ok: false, reason: 'no blather waiting on a description right now' };
+          if (r.active.describer.ai) return { ok: false, reason: 'Chloe is describing this one' };
+          if (r.active.describer.id !== id) return { ok: false, reason: 'only the describer (' + r.active.describer.name + ') posts the clue' };
+          r.active.clue = t;
+          r.active.phase = 'guessing';
+          r.active.endsAt = clock.now() + BLATHER_PHASE_MS;
+          return setBlather(r).then(function () {
+            log('[chloe.blather] clue in for ' + r.active.id);
+            return { ok: true, value: { rec: r } };
+          });
+        });
+      });
+    }
+    function blatherAi(byId) {
+      return sweepBlather(clock.now()).then(function () {
+        return getBlather().then(function (r) {
+          if (!r.active || r.active.phase !== 'describing') return { ok: false, reason: 'no blather waiting on a description right now' };
+          if (r.active.describer.ai) return { ok: false, reason: 'Chloe is already describing' };
+          r.active.describer = { id: 'CHLOE', name: 'Chloe', ai: true };
+          return blatherChloeClue(r.active).then(function (clue) {
+            r.active.clue = clue;
+            r.active.phase = 'guessing';
+            r.active.endsAt = clock.now() + BLATHER_PHASE_MS;
+            return setBlather(r).then(function () {
+              log('[chloe.blather] Chloe took over ' + r.active.id);
+              return { ok: true, value: { rec: r } };
+            });
+          });
+        });
+      });
+    }
+    function blatherGuess(uid, name, pick) {
+      var id = String(uid == null ? '' : uid);
+      if (!isSnowflakeId(id)) return Promise.resolve({ ok: false, reason: 'no user id' });
+      var p = String(pick == null ? '' : pick).trim();
+      if (!p) return Promise.resolve({ ok: false, reason: 'pick from the board: blather guess <n|phrase>' });
+      return sweepBlather(clock.now()).then(function () {
+        return getBlather().then(function (r) {
+          if (!r.active || r.active.phase !== 'guessing') return { ok: false, reason: 'no blather taking guesses right now' };
+          if (r.active.describer.id === id) return { ok: false, reason: 'the describer already knows -- let the others guess' };
+          if (r.active.guesses.some(function (e) { return e.id === id; })) return { ok: false, reason: 'you already guessed this one' };
+          var item = null;
+          if (/^\d+$/.test(p)) {
+            var ix = parseInt(p, 10) - 1;
+            if (ix >= 0 && ix < r.active.items.length) item = r.active.items[ix];
+          } else {
+            var low = p.toLowerCase();
+            var hit = r.active.items.filter(function (it) { return it.toLowerCase() === low; })[0];
+            if (hit) item = hit;
+          }
+          if (!item) return { ok: false, reason: 'not on the board -- pick 1-' + r.active.items.length + ' or the exact phrase' };
+          r.active.guesses.push({ id: id, name: String(name || 'someone').slice(0, 32), pick: item });
+          return setBlather(r).then(function () { return { ok: true, value: { count: r.active.guesses.length, pick: item } }; });
+        });
+      });
+    }
+    function blatherCancel(byId) {
+      return getBlather().then(function (r) {
+        if (!r.active) return { ok: false, reason: 'no blather running' };
+        var a = r.active;
+        r.active = null;
+        r.past.unshift({ id: a.id, theme: a.theme, secret: a.secret, result: 'cancelled', endedAt: clock.now(), reason: 'cancelled', by: String(byId == null ? '' : byId) || null });
+        r.past = r.past.slice(0, BLATHER_PAST_MAX);
+        return setBlather(r).then(function () {
+          return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'blather-cancel', reason: a.theme }).then(function () {
+            return { ok: true, value: r };
+          });
+        });
+      });
+    }
+    function blatherClose(byId, why) {
+      return getBlather().then(function (r) {
+        if (!r.active || r.active.phase !== 'guessing') return { ok: false, reason: 'no blather vote to close' };
+        var a = r.active;
+        var right = a.guesses.filter(function (g) { return g.pick === a.secret; });
+        var head = 'it was \u201c' + a.secret + '\u201d -- ' + right.length + ' of ' + a.guesses.length + ' guessed it';
+        var names = right.map(function (g) { return g.name; });
+        var detail = names.length ? 'correct: ' + names.join(', ') + ' (' + a.describer.name + ' scores ' + right.length + ')' : 'nobody got it -- ' + a.describer.name + ' scores 0';
+        var result = head + '. ' + detail;
+        r.active = null;
+        r.past.unshift({ id: a.id, theme: a.theme, secret: a.secret, result: result, endedAt: clock.now(), reason: String(why || 'closed'), by: String(byId == null ? '' : byId) || null });
+        r.past = r.past.slice(0, BLATHER_PAST_MAX);
+        return setBlather(r).then(function () {
+          return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'blather-close', reason: a.secret.slice(0, 60) + ' \u2192 ' + right.length + '/' + a.guesses.length }).then(function () {
+            log('[chloe.blather] closed ' + a.id + ' (' + right.length + '/' + a.guesses.length + ')');
+            return { ok: true, winners: names, correct: right.length, total: a.guesses.length, result: result };
+          });
+        });
+      });
+    }
+    // Lazy expiry: cancels a stale describing round, closes a stale guessing one.
+    // Never throws.
+    function sweepBlather(now) {
+      return getBlather().then(function (r) {
+        if (!r.active || r.active.endsAt > now) return null;
+        if (r.active.phase !== 'guessing') {
+          var a = r.active;
+          r.active = null;
+          return setBlather(r).then(function () {
+            log('[chloe.blather] expired describing ' + a.id + ' (cancelled)');
+            return { cancelled: true, id: a.id };
+          });
+        }
+        var bid = r.active.id;
+        return blatherClose(null, 'auto-close').then(function (res) {
+          if (!res.ok) return null;
+          return { tallied: true, id: bid, result: res.result, winners: res.winners };
+        });
+      }, function () { return null; });
+    }
+    // Poll-lane expiry: cancels stale describing rounds, posts results for stale
+    // guessing rounds when nobody is typing verbs. Front-end only, fail-swallow.
+    function processBlatherExpiry() {
+      if (typeof cfg.send !== 'function') return Promise.resolve(null);
+      return sweepBlather(clock.now()).then(function (sw) {
+        if (!sw) return null;
+        if (sw.cancelled) {
+          return Promise.resolve(cfg.send(cfg.channelId, 'BLATHER ' + sw.id + ' fizzled -- no description in time')).then(function () {
+            log('[chloe.blather] expiry cancelled ' + sw.id);
+            return { fired: true, id: sw.id, cancelled: true };
+          }, function (e) { log('[chloe.blather] expiry send failed (' + ((e && e.message) || e) + ')'); return null; });
+        }
+        return Promise.resolve(cfg.send(cfg.channelId, 'BLATHER over: ' + sw.result)).then(function () {
+          log('[chloe.blather] expiry posted for ' + sw.id);
+          return { fired: true, id: sw.id, winners: (sw.winners || []).length };
+        }, function (e) { log('[chloe.blather] expiry send failed (' + ((e && e.message) || e) + ')'); return null; });
+      }, function () { return null; });
+    }
+    // ---- G4: Airlock deduction module as a Discord chat verb (airlock deduction rotated, FULL) ----
+    // One round per channel: players join the table (airlock join; mod adds AI
+    // crewmates from AIRLOCK_PERSONAS via airlock ai, 6 seats max) → mod starts
+    // (≥3 players): saboteur picked at random, secrets dealt by direct
+    // sendDmText calls (crew get the word, saboteur gets the role card WITHOUT
+    // the word; per-recipient fail-swallow, failures dropped with a public
+    // note; <3 delivered → refuse) → clue phase (one word each via airlock clue;
+    // AI seats auto-clue at vote-open via brain/mock) → voting opens
+    // automatically when all humans clued (or mod force-open, or 24h expiry):
+    // clue board + one banter line from a random AI seat → command votes
+    // (authenticated, not self, one each) → mod closes (≥1 vote): most-voted
+    // ejected (ties random); ejected == saboteur → steal phase (human saboteur
+    // airlock steal; AI saboteur guesses inline via brain/heuristic) → resolve
+    // (airlock rules verbatim) + lifetime scoreboard (crew win: crew +1 each +
+    // correct voters +1; sab win: sab +3). R8-style quarantine. No cfg key
+    // (verb-only panel). The secret word is NEVER in any ack/embed/log — only
+    // crew DM bodies.
+    var AIRLOCK_KEY = 'airlock:' + cfg.channelId;
+    var AIRLOCK_CATS = [
+      { name: "Deep Space", words: [{w:"Comet",a:"tail"},{w:"Nebula",a:"dust"},{w:"Quasar",a:"bright"},{w:"Pulsar",a:"spin"},{w:"Blackhole",a:"gravity"},{w:"Asteroid",a:"rock"},{w:"Satellite",a:"orbit"},{w:"Rocket",a:"launch"},{w:"Galaxy",a:"spiral"},{w:"Meteor",a:"streak"},{w:"Eclipse",a:"shadow"},{w:"Gravity",a:"pull"},{w:"Oxygen",a:"breathe"},{w:"Airlock",a:"hatch"},{w:"Reactor",a:"core"},{w:"Beacon",a:"signal"}] },
+      { name: "The Galley", words: [{w:"Kettle",a:"steam"},{w:"Skillet",a:"sizzle"},{w:"Pepper",a:"grind"},{w:"Noodle",a:"slurp"},{w:"Ration",a:"packet"},{w:"Freezer",a:"frost"},{w:"Ladle",a:"scoop"},{w:"Yeast",a:"rise"},{w:"Toast",a:"crumb"},{w:"Garlic",a:"clove"},{w:"Butter",a:"melt"},{w:"Whisk",a:"froth"},{w:"Cinnamon",a:"spice"},{w:"Broth",a:"simmer"},{w:"Peeler",a:"skin"},{w:"Platter",a:"serve"}] },
+      { name: "Old Earth", words: [{w:"Lighthouse",a:"beam"},{w:"Glacier",a:"ice"},{w:"Volcano",a:"ash"},{w:"Harbor",a:"dock"},{w:"Canyon",a:"echo"},{w:"Monsoon",a:"rain"},{w:"Prairie",a:"grass"},{w:"Reef",a:"coral"},{w:"Tundra",a:"frozen"},{w:"Geyser",a:"spout"},{w:"Delta",a:"river"},{w:"Dune",a:"sand"},{w:"Fjord",a:"cliff"},{w:"Savanna",a:"lion"},{w:"Marsh",a:"reed"},{w:"Summit",a:"peak"}] }
+    ];
+    var MOCK_BLUFF = ["signal","core","drift","static","pressure","vacuum","hollow","current","ember","hatch","cycle","relay","vapor","husk","spark"];
+    var MOCK_SUSPECT = [function (n) { return n + " answered too fast \u2014 that's a bluff."; }, function (n) { return "Something's off about " + n + "."; }, function (n) { return "If it's not " + n + ", I'll eat my helmet."; }, function (n) { return n + "'s word fits anything. Suspicious."; }, function (n) { return n + " is overthinking it. Classic tell."; }];
+    var AIRLOCK_PERSONAS = [
+      { name: "Vex", voice: "cocky, clipped" }, { name: "Pip", voice: "nervous, over-explains" },
+      { name: "Marlo", voice: "laid-back, wry" }, { name: "Juno", voice: "dry, precise" },
+      { name: "Cass", voice: "blunt, impatient" }, { name: "Rook", voice: "deadpan, literal" }
+    ];
+    var AIRLOCK_PAST_MAX = 5, AIRLOCK_MAX_SEATS = 6, AIRLOCK_PHASE_MS = 86400000, AIRLOCK_SCORES_MAX = 30;
+    function airlockNorm(s) { return String(s == null ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, ''); }
+    function cleanAirlockPlayer(p) {
+      if (!p || typeof p !== 'object') return null;
+      var id = String(p.id || '');
+      if (!isSnowflakeId(id) && !/^AI\d+$/.test(id) && id !== 'CHLOE') return null;
+      return { id: id, name: String(p.name || 'someone').slice(0, 32), ai: p.ai === true, persona: String(p.persona || ''), voice: String(p.voice || '') };
+    }
+    function cleanAirlock(v) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+      if (v.active === undefined && v.lobby === undefined && v.next === undefined) return null;
+      var dropped = 0;
+      var next = Math.floor(Number(v.next)); if (!isFinite(next) || next < 1) next = 1;
+      var lobby = [];
+      (Array.isArray(v.lobby) ? v.lobby : []).forEach(function (p) { var c = cleanAirlockPlayer(p); if (c) { if (lobby.length < AIRLOCK_MAX_SEATS) lobby.push(c); } else dropped++; });
+      var scores = {};
+      if (v.scores && typeof v.scores === 'object' && !Array.isArray(v.scores)) {
+        Object.keys(v.scores).forEach(function (k) { var n = Number(v.scores[k]); if (isFinite(n) && n > 0) scores[String(k).slice(0, 32)] = Math.floor(n); });
+      }
+      var active = null;
+      if (v.active != null) {
+        var a = v.active;
+        if (a && typeof a === 'object' && (a.phase === 'clue' || a.phase === 'vote' || a.phase === 'steal') && a.secret && typeof a.secret.w === 'string' && typeof a.sabId === 'string') {
+          var ps = [];
+          (Array.isArray(a.players) ? a.players : []).forEach(function (p) { var c = cleanAirlockPlayer(p); if (c) ps.push(c); else dropped++; });
+          var clues = {};
+          if (a.clues && typeof a.clues === 'object') Object.keys(a.clues).forEach(function (k) { if (typeof a.clues[k] === 'string' && a.clues[k]) clues[k] = a.clues[k].slice(0, 32); });
+          var susp = {};
+          if (a.suspicion && typeof a.suspicion === 'object') Object.keys(a.suspicion).forEach(function (k) { var n = Number(a.suspicion[k]); if (isFinite(n)) susp[k] = n; });
+          var votes = {};
+          if (a.votes && typeof a.votes === 'object') Object.keys(a.votes).forEach(function (k) { if (typeof a.votes[k] === 'string' && a.votes[k]) votes[k] = a.votes[k]; });
+          active = { id: String(a.id || ('a' + next)), theme: String(a.theme || '').slice(0, 40),
+            items: (Array.isArray(a.items) ? a.items : []).filter(function (x) { return typeof x === 'string'; }).slice(0, 24),
+            secret: { w: a.secret.w.slice(0, 80), a: String(a.secret.a || '').slice(0, 80) },
+            sabId: a.sabId, players: ps, clues: clues, suspicion: susp, votes: votes, phase: a.phase,
+            stealId: (a.stealId != null ? String(a.stealId) : null),
+            endsAt: (isFinite(Number(a.endsAt)) ? Number(a.endsAt) : 0),
+            by: String(a.by || ''), at: (typeof a.at === 'number' && isFinite(a.at)) ? a.at : 0 };
+        } else dropped++;
+      }
+      var past = [];
+      (Array.isArray(v.past) ? v.past : []).slice(0, AIRLOCK_PAST_MAX).forEach(function (p) {
+        if (p && typeof p === 'object' && typeof p.result === 'string') past.push(p);
+        else dropped++;
+      });
+      return { rec: { next: next, active: active, lobby: lobby, past: past, scores: scores, lobbyAt: (isFinite(Number(v.lobbyAt)) ? Number(v.lobbyAt) : null) }, dropped: dropped };
+    }
+    function getAirlock() {
+      return Promise.resolve(store.get(AIRLOCK_KEY)).then(function (v) {
+        if (v == null) return { next: 1, active: null, lobby: [], past: [], scores: {}, lobbyAt: null };
+        var c = cleanAirlock(v);
+        if (c) {
+          if (c.dropped) log('[chloe.store] airlock: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies'));
+          return c.rec;
+        }
+        return quarantineStore(AIRLOCK_KEY, v, 'bad root shape').then(function () { return { next: 1, active: null, lobby: [], past: [], scores: {}, lobbyAt: null }; });
+      }, function (e) { log('[chloe.store] airlock read failed, using fresh (' + ((e && e.message) || e) + ')'); return { next: 1, active: null, lobby: [], past: [], scores: {}, lobbyAt: null }; });
+    }
+    function setAirlock(rec) { return Promise.resolve(store.set(AIRLOCK_KEY, rec)).then(function () { return rec; }); }
+    function airlockBoardText(a) {
+      return 'clues are in \u2014 ' + a.players.map(function (p) { return '**' + p.name + '** said `' + (a.clues[p.id] || '?') + '`'; }).join(', ') + '. One of them is bluffing.';
+    }
+    function airlockStatusAck(rec) {
+      var pfx = cfg.commandPrefix || '!chloe';
+      var top = Object.keys(rec.scores).sort(function (x, y) { return rec.scores[y] - rec.scores[x]; }).slice(0, 3);
+      var board = top.length ? ' standings: ' + top.map(function (n) { return n + ' (' + rec.scores[n] + ')'; }).join(' \u00b7 ') : '';
+      if (rec.active) {
+        var left = rec.active.endsAt - clock.now();
+        var when = left > 0 ? ('open for ' + humanGap(left)) : 'closing now';
+        var names = rec.active.players.map(function (p) { return p.name; }).join(', ');
+        if (rec.active.phase === 'clue') return 'AIRLOCK ' + rec.active.id + ' (' + when + '): ' + names + ' seated -- ' + rec.active.players.filter(function (p) { return !p.ai && rec.active.clues[p.id]; }).length + '/' + rec.active.players.filter(function (p) { return !p.ai; }).length + ' clues in. ' + pfx + ' airlock clue <word>.' + board;
+        if (rec.active.phase === 'vote') return 'AIRLOCK ' + rec.active.id + ' (' + when + '): vote who the saboteur is -- ' + pfx + ' airlock vote @user.' + board;
+        return 'AIRLOCK ' + rec.active.id + ' (' + when + '): waiting on the exposed saboteur\u2019s steal-guess.' + board;
+      }
+      var line = 'no airlock running -- join the table with ' + pfx + ' airlock join' + (rec.lobby.length ? ' (' + rec.lobby.length + ' seated)' : '') + '.';
+      if (rec.past.length && rec.past[0]) line += '\nlast: ' + rec.past[0].result;
+      return line + board;
+    }
+    function airlockJoin(uid, name) {
+      var id = String(uid == null ? '' : uid);
+      if (!isSnowflakeId(id)) return Promise.resolve({ ok: false, reason: 'no user id' });
+      return getAirlock().then(function (r) {
+        if (r.active) return { ok: false, reason: 'a round is already running -- wait for the next table' };
+        if (r.lobby.some(function (p) { return p.id === id; })) return { ok: false, reason: 'you already have a seat' };
+        if (r.lobby.length >= AIRLOCK_MAX_SEATS) return { ok: false, reason: 'the table is full (' + AIRLOCK_MAX_SEATS + ')' };
+        r.lobby.push({ id: id, name: String(name || 'someone').slice(0, 32), ai: false, persona: '', voice: '' });
+        r.lobbyAt = clock.now();
+        return setAirlock(r).then(function () { return { ok: true, value: { count: r.lobby.length } }; });
+      });
+    }
+    function airlockAi(byId, n) {
+      var k = Math.floor(Number(n)); if (!isFinite(k) || k < 1) k = 1; if (k > 5) k = 5;
+      return getAirlock().then(function (r) {
+        if (r.active) return { ok: false, reason: 'a round is already running -- wait for the next table' };
+        var added = 0;
+        while (added < k && r.lobby.length < AIRLOCK_MAX_SEATS) {
+          var used = r.lobby.map(function (p) { return p.persona; });
+          var cand = AIRLOCK_PERSONAS.filter(function (ps) { return used.indexOf(ps.name) < 0; })[0];
+          if (!cand) break;
+          r.lobby.push({ id: 'AI' + r.lobby.length, name: cand.name, ai: true, persona: cand.name, voice: cand.voice });
+          added++;
+        }
+        if (!added) return { ok: false, reason: 'the table is full (' + AIRLOCK_MAX_SEATS + ')' };
+        r.lobbyAt = clock.now();
+        return setAirlock(r).then(function () { return { ok: true, value: { count: r.lobby.length, added: added } }; });
+      });
+    }
+    function airlockStart(byId) {
+      return sweepAirlock(clock.now()).then(function () {
+        return getAirlock().then(function (r) {
+          if (r.active) return { ok: false, reason: 'a round is already running -- close it first' };
+          if (r.lobby.length < 3) return { ok: false, reason: 'need at least 3 seated to start (' + r.lobby.length + ' in) -- ' + (cfg.commandPrefix || '!chloe') + ' airlock join' };
+          if (typeof sendDmText !== 'function') return { ok: false, reason: 'DM delivery unavailable -- cannot deal secrets' };
+          var cat = AIRLOCK_CATS[Math.floor(Math.random() * AIRLOCK_CATS.length)];
+          var cell = cat.words[Math.floor(Math.random() * cat.words.length)];
+          var sab = r.lobby[Math.floor(Math.random() * r.lobby.length)].id;
+          var players = r.lobby.slice();
+          var chain = Promise.resolve(), failed = [];
+          players.filter(function (p) { return !p.ai; }).forEach(function (p) {
+            chain = chain.then(function () {
+              var body = p.id === sab
+                ? 'AIRLOCK ' + ('a' + r.next) + ': you are the SABOTEUR. Category: ' + cat.name + '. You do NOT know the secret word. Blend in -- bluff a word that fits.'
+                : 'AIRLOCK ' + ('a' + r.next) + ': you are CREW. Secret word: ' + cell.w + ' (a ' + cat.name + ' word). Say one word that hints at it -- not too obvious, or the saboteur steals it.';
+              return Promise.resolve(sendDmText(p.id, body)).then(function (res) {
+                if (!res || !res.ok) failed.push(p.name);
+              }, function () { failed.push(p.name); });
+            });
+          });
+          return chain.then(function () {
+            var delivered = players.filter(function (p) { return p.ai || failed.indexOf(p.name) < 0; });
+            if (delivered.length < 3) return { ok: false, reason: 'could not DM ' + failed.join(', ') + ' -- secrets undelivered, round cancelled' };
+            if (delivered.every(function (p) { return p.ai; })) return { ok: false, reason: 'no humans reachable -- round cancelled' };
+            var sabId = sab;
+            if (!delivered.some(function (p) { return p.id === sabId; })) {
+              var cands = delivered.filter(function (p) { return !p.ai; });
+              sabId = (cands.length ? cands : delivered)[Math.floor(Math.random() * (cands.length ? cands : delivered).length)].id;
+            }
+            var rec = { next: r.next + 1, active: { id: 'a' + r.next, theme: cat.name, items: cat.words.map(function (w) { return w.w; }),
+              secret: { w: cell.w, a: cell.a }, sabId: sabId, players: delivered, clues: {}, suspicion: {}, votes: {},
+              phase: 'clue', stealId: null, endsAt: clock.now() + AIRLOCK_PHASE_MS, by: String(byId == null ? '' : byId) || null, at: clock.now() },
+              lobby: [], lobbyAt: null, past: r.past, scores: r.scores };
+            return setAirlock(rec).then(function () {
+              return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'airlock-start', reason: cat.name + ' (' + delivered.length + ' players)' }).then(function () {
+                log('[chloe.airlock] started ' + rec.active.id + ' (' + delivered.length + ' players)');
+                return { ok: true, value: { rec: rec, dropped: failed } };
+              });
+            });
+          });
+        });
+      });
+    }
+    // Chloe/AI clue generation (shared by vote-open fill and ai takeover paths).
+    function airlockBrainClue(p, a) {
+      var gen = (typeof cfg.airlockFn === 'function')
+        ? Promise.resolve().then(function () { return cfg.airlockFn({ kind: 'clue', speaker: p.name, voice: p.voice || 'dry', isSab: p.id === a.sabId, secret: a.secret.w, associate: a.secret.a, theme: a.theme }); }).then(function (res) {
+            var v = res && res.ok ? String(res.value || '').trim().split(/\s+/)[0] : '';
+            return v || null;
+          }, function (e) { log('[chloe.airlock] brain clue failed, using fallback (' + ((e && e.message) || e) + ')'); return null; })
+        : Promise.resolve(null);
+      return gen.then(function (line) {
+        if (line) return line.slice(0, 32);
+        return p.id === a.sabId ? MOCK_BLUFF[Math.floor(Math.random() * MOCK_BLUFF.length)] : a.secret.a;
+      });
+    }
+    function airlockClue(uid, name, word) {
+      var id = String(uid == null ? '' : uid);
+      var w = neutralizePings(String(word == null ? '' : word).trim()).split(/\s+/)[0] || '';
+      if (!w) return Promise.resolve({ ok: false, reason: 'say one word: airlock clue <word>' });
+      return sweepAirlock(clock.now()).then(function () {
+        return getAirlock().then(function (r) {
+          if (!r.active || r.active.phase !== 'clue') return { ok: false, reason: 'no airlock taking clues right now' };
+          if (!r.active.players.some(function (p) { return p.id === id; })) return { ok: false, reason: 'only players at this table clue' };
+          if (r.active.clues[id]) return { ok: false, reason: 'your word is already in' };
+          r.active.clues[id] = w.slice(0, 32);
+          r.active.suspicion[id] = (id === r.active.sabId ? 0.42 : 0.22) + Math.random() * 0.33;
+          var humansLeft = r.active.players.filter(function (p) { return !p.ai && !r.active.clues[p.id]; });
+          return setAirlock(r).then(function () {
+            if (!humansLeft.length) return airlockOpenVoting(null);
+            return { ok: true, value: { count: Object.keys(r.active.clues).length } };
+          });
+        });
+      });
+    }
+    // Opens voting: fills missing AI clues, posts board + one banter line.
+    function airlockOpenVoting(byId) {
+      return sweepAirlock(clock.now()).then(function () {
+        return getAirlock().then(function (r) {
+          if (!r.active || r.active.phase !== 'clue') return { ok: false, reason: 'no airlock taking clues right now' };
+          var a = r.active;
+          var missing = a.players.filter(function (p) { return p.ai && !a.clues[p.id]; });
+          var chain = Promise.resolve();
+          missing.forEach(function (p) {
+            chain = chain.then(function () {
+              return airlockBrainClue(p, a).then(function (line) {
+                a.clues[p.id] = line;
+                a.suspicion[p.id] = (p.id === a.sabId ? 0.42 : 0.22) + Math.random() * 0.33;
+              });
+            });
+          });
+          return chain.then(function () {
+            a.phase = 'vote';
+            a.endsAt = clock.now() + AIRLOCK_PHASE_MS;
+            var ais = a.players.filter(function (p) { return p.ai; });
+            var banter = null;
+            var bchain = Promise.resolve();
+            if (ais.length) {
+              var sp = ais[Math.floor(Math.random() * ais.length)];
+              var others = a.players.filter(function (x) { return x.id !== sp.id; });
+              var tgt = sp.id === a.sabId ? others[Math.floor(Math.random() * others.length)]
+                : others.slice().sort(function (x, y) { return (a.suspicion[y.id] || 0) - (a.suspicion[x.id] || 0); })[0];
+              bchain = bchain.then(function () {
+                var gen = (typeof cfg.airlockFn === 'function')
+                  ? Promise.resolve().then(function () { return cfg.airlockFn({ kind: 'suspect', speaker: sp.name, voice: sp.voice || 'dry', target: tgt.name }); }).then(function (res) {
+                      return (res && res.ok && String(res.value || '').trim()) || null;
+                    }, function () { return null; })
+                  : Promise.resolve(null);
+                return gen.then(function (line) {
+                  banter = line || MOCK_SUSPECT[Math.floor(Math.random() * MOCK_SUSPECT.length)](tgt.name);
+                  a.suspicion[tgt.id] = (a.suspicion[tgt.id] || 0) + 0.12;
+                });
+              });
+            }
+            return bchain.then(function () {
+              return setAirlock(r).then(function () {
+                log('[chloe.airlock] voting opened for ' + a.id);
+                return { ok: true, value: { rec: r, board: airlockBoardText(a), banter: banter } };
+              });
+            });
+          });
+        });
+      });
+    }
+    // Pure AI vote (suspicion weights, no AI spend): saboteur deflects randomly,
+    // crew votes the most suspicious other seat.
+    function aiVoteAirlock(players, sabId, suspicion, selfId, rand) {
+      var rnd = (typeof rand === 'function') ? rand : Math.random;
+      var others = (players || []).filter(function (p) { return p.id !== selfId; });
+      if (!others.length) return selfId;
+      if (selfId === sabId) return others[Math.floor(rnd() * others.length)].id;
+      return others.slice().sort(function (x, y) { return ((suspicion || {})[y.id] || 0) - ((suspicion || {})[x.id] || 0); })[0].id;
+    }
+    function airlockVote(uid, name, targetRaw) {
+      var id = String(uid == null ? '' : uid);
+      var t = String(targetRaw == null ? '' : targetRaw).trim();
+      return sweepAirlock(clock.now()).then(function () {
+        return getAirlock().then(function (r) {
+          if (!r.active || r.active.phase !== 'vote') return { ok: false, reason: 'voting is not open yet' };
+          if (!r.active.players.some(function (p) { return p.id === id; })) return { ok: false, reason: 'only players at this table vote' };
+          var dm = t.match(/(\d{8,32}|AI\d+)/);
+          var tid = dm ? dm[1] : null;
+          if (!tid || !r.active.players.some(function (p) { return p.id === tid; })) return { ok: false, reason: 'vote a seated player: airlock vote @user' };
+          if (tid === id) return { ok: false, reason: 'you cannot vote for yourself' };
+          if (r.active.votes[id]) return { ok: false, reason: 'your vote is already in' };
+          r.active.votes[id] = tid;
+          return setAirlock(r).then(function () {
+            var total = Object.keys(r.active.votes).length;
+            var allIn = r.active.players.every(function (p) { return r.active.votes[p.id]; });
+            return { ok: true, value: { count: total, allIn: allIn } };
+          });
+        });
+      });
+    }
+    // Pure steal-guess heuristic (mockSabGuess port): score each word by
+    // clue-associate/name matches, take the best at 55% else random.
+    function mockSabGuess(words, clues, rand) {
+      var rnd = (typeof rand === 'function') ? rand : Math.random;
+      var norm = function (s) { return String(s == null ? '' : s).toLowerCase().replace(/[^a-z0-9]/g, ''); };
+      var crew = Object.keys(clues || {}).map(function (k) { return norm(clues[k]); });
+      var best = null, bs = -1;
+      (words || []).forEach(function (cell) {
+        var sc = 0;
+        crew.forEach(function (cl) { if (cl && (norm(cell.a) === cl || norm(cell.w) === cl)) sc += 2; });
+        if (sc > bs) { bs = sc; best = cell; }
+      });
+      if (best && bs > 0 && rnd() < 0.55) return best.w;
+      var pool = (words || []).slice();
+      return pool.length ? pool[Math.floor(rnd() * pool.length)].w : '';
+    }
+    function airlockAwardScores(r, crewWin, votersForSab) {
+      if (crewWin) {
+        r.active.players.forEach(function (p) { if (p.id !== r.active.sabId) r.scores[p.name] = (r.scores[p.name] || 0) + 1; });
+        (votersForSab || []).forEach(function (v) { r.scores[v] = (r.scores[v] || 0) + 1; });
+      } else {
+        var sab = r.active.players.filter(function (p) { return p.id === r.active.sabId; })[0];
+        if (sab) r.scores[sab.name] = (r.scores[sab.name] || 0) + 3;
+      }
+      var keys = Object.keys(r.scores);
+      if (keys.length > AIRLOCK_SCORES_MAX) {
+        keys.sort(function (x, y) { return r.scores[x] - r.scores[y]; });
+        keys.slice(0, keys.length - AIRLOCK_SCORES_MAX).forEach(function (k) { delete r.scores[k]; });
+      }
+    }
+    function airlockFinishRound(r, crewWin, detail, byId, why) {
+      var a = r.active;
+      var names = {};
+      a.players.forEach(function (p) { names[p.id] = p.name; });
+      var votersForSab = Object.keys(a.votes).filter(function (v) { return a.votes[v] === a.sabId; }).map(function (v) { return names[v] || v; });
+      airlockAwardScores(r, crewWin, votersForSab);
+      var result = (crewWin ? 'TABLE WINS' : 'SABOTEUR WINS') + ': ' + detail;
+      r.past.unshift({ id: a.id, theme: a.theme, secretW: a.secret.w, result: result, votes: JSON.parse(JSON.stringify(a.votes)), endedAt: clock.now(), reason: String(why || 'closed'), by: String(byId == null ? '' : byId) || null });
+      r.past = r.past.slice(0, AIRLOCK_PAST_MAX);
+      r.active = null;
+      return setAirlock(r).then(function () {
+        return appendModLog({ at: clock.now(), byModId: String(byId == null ? '' : byId) || null, action: 'airlock-close', reason: a.theme + ' \u2192 ' + result.slice(0, 120) }).then(function () {
+          log('[chloe.airlock] closed ' + a.id + ' (' + result.slice(0, 60) + ')');
+          return { ok: true, crewWin: crewWin, result: result, ejected: a.ejected, saboteur: names[a.sabId] };
+        });
+      });
+    }
+    function airlockClose(byId, why) {
+      return getAirlock().then(function (r) {
+        if (!r.active || r.active.phase !== 'vote') return { ok: false, reason: 'no airlock vote to close' };
+        var a = r.active;
+        a.players.filter(function (p) { return p.ai && !a.votes[p.id]; }).forEach(function (p) {
+          a.votes[p.id] = aiVoteAirlock(a.players, a.sabId, a.suspicion, p.id);
+        });
+        var count = {};
+        Object.keys(a.votes).forEach(function (v) { var t = a.votes[v]; count[t] = (count[t] || 0) + 1; });
+        var ids = Object.keys(count);
+        if (!ids.length) return { ok: false, reason: 'no votes yet' };
+        var best = -1;
+        ids.forEach(function (id) { if (count[id] > best) best = count[id]; });
+        var tied = ids.filter(function (id) { return count[id] === best; });
+        var ejected = tied[Math.floor(Math.random() * tied.length)];
+        a.ejected = ejected;
+        var names = {};
+        a.players.forEach(function (p) { names[p.id] = p.name; });
+        if (ejected !== a.sabId) {
+          return airlockFinishRound(r, false, 'airlock vented ' + names[ejected] + ' (' + best + ' vote' + (best === 1 ? '' : 's') + '). Wrong \u2014 ' + names[ejected] + ' was crew. The saboteur (' + names[a.sabId] + ') walks free.', byId, why);
+        }
+        var sabP = a.players.filter(function (p) { return p.id === a.sabId; })[0];
+        if (!sabP.ai) {
+          a.phase = 'steal';
+          a.stealId = ejected;
+          a.endsAt = clock.now() + AIRLOCK_PHASE_MS;
+          return setAirlock(r).then(function () {
+            log('[chloe.airlock] ' + names[ejected] + ' exposed, steal-guess pending');
+            return { ok: true, value: { steal: true, ejected: ejected, name: names[ejected] } };
+          });
+        }
+        var real = AIRLOCK_CATS.filter(function (c) { return c.name === a.theme; })[0];
+        var amap = {};
+        (real ? real.words : []).forEach(function (cell) { amap[cell.w] = cell.a; });
+        var cells = a.items.map(function (w) { return { w: w, a: amap[w] || '' }; });
+        var gen = (typeof cfg.airlockFn === 'function')
+          ? Promise.resolve().then(function () { return cfg.airlockFn({ kind: 'steal', speaker: sabP.name, voice: sabP.voice || 'dry', theme: a.theme, options: a.items.slice(), secret: '', associate: '' }); }).then(function (res) {
+              var v = res && res.ok ? String(res.value || '').trim().split(/\s+/)[0] : '';
+              return v || null;
+            }, function () { return null; })
+          : Promise.resolve(null);
+        return gen.then(function (guess) {
+          var g2 = guess || mockSabGuess(cells, a.clues);
+          var stole = airlockNorm(g2) === airlockNorm(a.secret.w);
+          if (stole) return airlockFinishRound(r, false, names[ejected] + ' was the saboteur \u2014 but guessed \u201c' + a.secret.w + '\u201d and stole it on the way out.', byId, why);
+          return airlockFinishRound(r, true, names[ejected] + ' was the saboteur; steal-guess \u201c' + g2 + '\u201d missed (\u201c' + a.secret.w + '\u201d). Table holds.', byId, why);
+        });
+      });
+    }
+    function airlockSteal(uid, word) {
+      var id = String(uid == null ? '' : uid);
+      var w = String(word == null ? '' : word).trim().split(/\s+/)[0] || '';
+      if (!w) return Promise.resolve({ ok: false, reason: 'guess the word: airlock steal <word>' });
+      return sweepAirlock(clock.now()).then(function () {
+        return getAirlock().then(function (r) {
+          if (!r.active || r.active.phase !== 'steal') return { ok: false, reason: 'no steal-guess pending' };
+          if (r.active.stealId !== id) return { ok: false, reason: 'only the exposed saboteur steals' };
+          var names = {};
+          r.active.players.forEach(function (p) { names[p.id] = p.name; });
+          if (airlockNorm(w) === airlockNorm(r.active.secret.w)) {
+            return airlockFinishRound(r, false, names[id] + ' was the saboteur \u2014 but guessed \u201c' + r.active.secret.w + '\u201d and stole it on the way out.', id, 'steal');
+          }
+          return airlockFinishRound(r, true, names[id] + ' was the saboteur; steal-guess \u201c' + w + '\u201d missed (\u201c' + r.active.secret.w + '\u201d). Table holds.', id, 'steal');
+        });
+      });
+    }
+    function airlockCancel(byId) {
+      return getAirlock().then(function (r) {
+        if (!r.active) {
+          if (!r.lobby.length) return { ok: false, reason: 'no airlock running' };
+          r.lobby = []; r.lobbyAt = null;
+          return setAirlock(r).then(function () { return { ok: true, value: { cleared: true } }; });
+        }
+        var a = r.active;
+        r.active = null;
+        r.lobby = []; r.lobbyAt = null;
+        r.past.unshift({ id: a.id, theme: a.theme, secretW: a.secret.w, result: 'cancelled', votes: {}, endedAt: clock.now(), reason: 'cancelled', by: String(byId == null ? '' : byId) || null });
+        r.past = r.past.slice(0, AIRLOCK_PAST_MAX);
+        return setAirlock(r).then(function () { return { ok: true, value: { cancelled: true } }; });
+      });
+    }
+    function airlockScores(rec) {
+      var top = Object.keys(rec.scores).sort(function (x, y) { return rec.scores[y] - rec.scores[x]; }).slice(0, 10);
+      if (!top.length) return 'no airlock scores yet -- play a round';
+      return 'airlock standings: ' + top.map(function (n, i) { return (i + 1) + '. ' + n + ' (' + rec.scores[n] + ')'; }).join(' \u00b7 ');
+    }
+    // Lazy expiry: briefing/clue stale → cancel; vote stale → tally if votes
+    // else cancel; steal stale → resolve as a miss. Never throws.
+    function sweepAirlock(now) {
+      return getAirlock().then(function (r) {
+        if (!r.active) {
+          if (r.lobby.length && r.lobbyAt && now - r.lobbyAt > AIRLOCK_PHASE_MS) {
+            r.lobby = []; r.lobbyAt = null;
+            return setAirlock(r).then(function () { return { cancelled: true, lobby: true }; });
+          }
+          return null;
+        }
+        if (r.active.endsAt > now) return null;
+        if (r.active.phase === 'steal') {
+          var nm = {};
+          r.active.players.forEach(function (p) { nm[p.id] = p.name; });
+          return airlockFinishRound(r, true, nm[r.active.stealId] + ' was the saboteur; steal-guess timed out (\u201c' + r.active.secret.w + '\u201d). Table holds.', null, 'auto-close');
+        }
+        if (r.active.phase === 'vote') {
+          var n = Object.keys(r.active.votes).length;
+          if (!n) {
+            var a = r.active;
+            r.active = null; r.lobby = [];
+            return setAirlock(r).then(function () { return { cancelled: true, id: a.id }; });
+          }
+          return airlockClose(null, 'auto-close').then(function (res) {
+            if (!res.ok) return null;
+            return { tallied: true, id: res.ejected, crewWin: res.crewWin, result: res.result };
+          });
+        }
+        var b = r.active;
+        r.active = null; r.lobby = [];
+        return setAirlock(r).then(function () {
+          log('[chloe.airlock] expired ' + b.phase + ' ' + b.id + ' (cancelled)');
+          return { cancelled: true, id: b.id };
+        });
+      }, function () { return null; });
+    }
+    // Poll-lane expiry: cancels stale tables, tallies stale votes, resolves
+    // stale steals when nobody is typing verbs. Front-end only, fail-swallow.
+    function processAirlockExpiry() {
+      if (typeof cfg.send !== 'function') return Promise.resolve(null);
+      return sweepAirlock(clock.now()).then(function (sw) {
+        if (!sw) return null;
+        if (sw.cancelled) {
+          return Promise.resolve(cfg.send(cfg.channelId, 'AIRLOCK ' + (sw.id || 'table') + ' fizzled -- not enough action in time')).then(function () {
+            return { fired: true, id: sw.id || null, cancelled: true };
+          }, function (e) { log('[chloe.airlock] expiry send failed (' + ((e && e.message) || e) + ')'); return null; });
+        }
+        return Promise.resolve(cfg.send(cfg.channelId, 'AIRLOCK over: ' + sw.result)).then(function () {
+          return { fired: true, id: sw.id || null, crewWin: sw.crewWin };
+        }, function (e) { log('[chloe.airlock] expiry send failed (' + ((e && e.message) || e) + ')'); return null; });
+      }, function () { return null; });
+    }
+    // ---- P7: tickets MINIMAL (support-desk subset; NO channel transport) ----
+    // Per-channel TICKET_KEY {next, items:[{id,by,byName,subject,priority,status,
+    // at,closedAt,events}]}. Anyone opens; the owner or a mod closes; mods set
+    // priority and pull transcripts. A transcript posts the ticket (subject +
+    // event log) to the modlog. Full channel create/delete stays declined (D13):
+    // threads-by-convention via subject lines. R8-style quarantine on bad root.
+    var TICKET_KEY = 'ticket:' + cfg.channelId;
+    var TICKET_MAX = 200;
+    var DM_OPEN_COOLDOWN_MS = 3600000;   // DM-2: one hello per user per hour (re-requests inside the window just point at the existing DM)
+    var TICKET_PRIORITIES = ['low', 'normal', 'high'];
+    function cleanTicketEvent(e) {
+      if (!e || typeof e !== 'object') return null;
+      if (typeof e.text !== 'string' || !e.text) return null;
+      return { at: (typeof e.at === 'number' && isFinite(e.at)) ? e.at : 0, by: String(e.by || ''), text: e.text.slice(0, 160) };
+    }
+    function cleanTickets(v) {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+      if (v.items === undefined && v.next === undefined) return null;
+      var dropped = 0;
+      var next = Math.floor(Number(v.next)); if (!isFinite(next) || next < 1) next = 1;
+      var items = [];
+      (Array.isArray(v.items) ? v.items : []).forEach(function (it) {
+        if (!it || typeof it !== 'object' || typeof it.id !== 'number' || !isSnowflakeId(it.by) || typeof it.subject !== 'string' || !it.subject.trim()) { dropped++; return; }
+        var evs = [];
+        (Array.isArray(it.events) ? it.events : []).slice(0, 20).forEach(function (e) { var c = cleanTicketEvent(e); if (c) evs.push(c); else dropped++; });
+        items.push({ id: it.id, by: String(it.by), byName: String(it.byName || 'someone').slice(0, 32),
+          subject: it.subject.slice(0, 200), priority: (TICKET_PRIORITIES.indexOf(it.priority) >= 0 ? it.priority : 'normal'),
+          status: (it.status === 'closed' ? 'closed' : 'open'),
+          claimedBy: (isSnowflakeId(it.claimedBy) ? String(it.claimedBy) : null),
+          claimedByName: String(it.claimedByName || '').slice(0, 32) || null,
+          at: (typeof it.at === 'number' && isFinite(it.at)) ? it.at : 0,
+          closedAt: (typeof it.closedAt === 'number' && isFinite(it.closedAt)) ? it.closedAt : null, events: evs });
+        if (it.id >= next) next = it.id + 1;
+      });
+      if (items.length > TICKET_MAX) { dropped += items.length - TICKET_MAX; items = items.slice(-TICKET_MAX); }
+      return { rec: { next: next, items: items }, dropped: dropped };
+    }
+    function getTickets() {
+      return Promise.resolve(store.get(TICKET_KEY)).then(function (v) {
+        if (v == null) return { next: 1, items: [] };
+        var c = cleanTickets(v);
+        if (c) {
+          if (c.dropped) log('[chloe.store] tickets: dropped ' + c.dropped + ' malformed entr' + (c.dropped === 1 ? 'y' : 'ies'));
+          return c.rec;
+        }
+        return quarantineStore(TICKET_KEY, v, 'bad root shape').then(function () { return { next: 1, items: [] }; });
+      }, function (e) { log('[chloe.store] tickets read failed, using fresh (' + ((e && e.message) || e) + ')'); return { next: 1, items: [] }; });
+    }
+    function setTickets(rec) { return Promise.resolve(store.set(TICKET_KEY, rec)).then(function () { return rec; }); }
+    function ticketNote(it, byId, text) {
+      it.events.push({ at: clock.now(), by: String(byId == null ? '' : byId), text: String(text || '').slice(0, 160) });
+      if (it.events.length > 20) it.events = it.events.slice(-20);
+    }
+    function ticketOpen(byId, byName, subject) {
+      var id = String(byId == null ? '' : byId);
+      if (!isSnowflakeId(id)) return Promise.resolve({ ok: false, reason: 'no user id' });
+      var sj = String(subject == null ? '' : subject).trim().slice(0, 200);
+      if (!sj) return Promise.resolve({ ok: false, reason: 'say what you need: ticket open <subject>' });
+      return getTickets().then(function (r) {
+        if (r.items.length >= TICKET_MAX) return { ok: false, reason: 'the ticket box is full (200) -- ask a mod to close old ones' };
+        var it = { id: r.next, by: id, byName: String(byName || 'someone').slice(0, 32), subject: sj, priority: 'normal', status: 'open', at: clock.now(), closedAt: null, events: [] };
+        ticketNote(it, id, 'opened by ' + it.byName);
+        r.items.push(it); r.next += 1;
+        return setTickets(r).then(function () {
+          return appendModLog({ at: clock.now(), byModId: id, action: 'ticket-open', reason: '#' + it.id + ' ' + sj }).then(function () {
+            log('[chloe.ticket] opened #' + it.id);
+            return { ok: true, value: it };
+          });
+        });
+      });
+    }
+    function ticketFind(r, id) {
+      var n = Number(id);
+      for (var i = 0; i < r.items.length; i++) if (r.items[i].id === n) return r.items[i];
+      return null;
+    }
+    function ticketClose(id, byId, reason) {
+      var me = String(byId == null ? '' : byId);
+      return getTickets().then(function (r) {
+        var it = ticketFind(r, id);
+        if (!it) return { ok: false, reason: 'no ticket #' + (isFinite(Number(id)) ? Number(id) : String(id)) };
+        if (it.status === 'closed') return { ok: false, reason: 'ticket #' + it.id + ' is already closed' };
+        if (!isMod(me) && it.by !== me) return { ok: false, reason: 'only the opener or a mod can close ticket #' + it.id };
+        it.status = 'closed'; it.closedAt = clock.now();
+        var rs = String(reason == null ? '' : reason).trim().slice(0, 200);
+        ticketNote(it, me, 'closed' + (rs ? (': ' + rs) : ''));
+        return setTickets(r).then(function () {
+          return appendModLog({ at: clock.now(), byModId: me || null, action: 'ticket-close', reason: '#' + it.id + ' ' + it.subject + (rs ? (' -- ' + rs) : '') }).then(function () {
+            return { ok: true, value: it };
+          });
+        });
+      });
+    }
+    function ticketSetPriority(id, pri, byId) {
+      var me = String(byId == null ? '' : byId);
+      if (!isMod(me)) return Promise.resolve({ ok: false, reason: 'only mods can set ticket priority' });
+      var p = String(pri == null ? '' : pri).trim().toLowerCase();
+      if (TICKET_PRIORITIES.indexOf(p) < 0) return Promise.resolve({ ok: false, reason: 'priority must be low, normal or high' });
+      return getTickets().then(function (r) {
+        var it = ticketFind(r, id);
+        if (!it) return { ok: false, reason: 'no ticket #' + (isFinite(Number(id)) ? Number(id) : String(id)) };
+        var old = it.priority;
+        it.priority = p;
+        ticketNote(it, me, 'priority ' + old + ' -> ' + p);
+        return setTickets(r).then(function () {
+          return appendModLog({ at: clock.now(), byModId: me, action: 'ticket-priority', reason: '#' + it.id + ' ' + old + ' -> ' + p }).then(function () {
+            return { ok: true, value: it };
+          });
+        });
+      });
+    }
+    function ticketTranscriptText(it) {
+      var lines = ['ticket #' + it.id + ' [' + it.priority + '] (' + it.status + '): ' + it.subject + ' -- opened by ' + (it.byName || ('<@' + it.by + '>')) + (it.claimedBy ? ' (claimed by ' + (it.claimedByName || ('<@' + it.claimedBy + '>')) + ')' : '')];
+      it.events.forEach(function (e) { lines.push('- ' + e.text); });
+      return lines.join('\n');
+    }
+    function ticketClaim(id, byId, byName) {
+      var me = String(byId == null ? '' : byId);
+      if (!isMod(me)) return Promise.resolve({ ok: false, reason: 'only mods can claim tickets' });
+      return getTickets().then(function (r) {
+        var it = ticketFind(r, id);
+        if (!it) return { ok: false, reason: 'no ticket #' + (isFinite(Number(id)) ? Number(id) : String(id)) };
+        if (it.status === 'closed') return { ok: false, reason: 'ticket #' + it.id + ' is already closed' };
+        it.claimedBy = me; it.claimedByName = String(byName || 'a mod').slice(0, 32);
+        ticketNote(it, me, 'claimed by ' + it.claimedByName);
+        return setTickets(r).then(function () {
+          return appendModLog({ at: clock.now(), byModId: me, action: 'ticket-claim', reason: '#' + it.id + ' ' + it.subject }).then(function () {
+            return { ok: true, value: it };
+          });
+        });
+      });
+    }
+    function ticketTranscript(id, byId) {
+      var me = String(byId == null ? '' : byId);
+      if (!isMod(me)) return Promise.resolve({ ok: false, reason: 'only mods can pull transcripts' });
+      return getTickets().then(function (r) {
+        var it = ticketFind(r, id);
+        if (!it) return { ok: false, reason: 'no ticket #' + (isFinite(Number(id)) ? Number(id) : String(id)) };
+        var text = ticketTranscriptText(it);
+        return appendModLog({ at: clock.now(), byModId: me, action: 'ticket-transcript', reason: text.slice(0, 2000) }).then(function () {
+          return { ok: true, text: text, value: it };
+        });
+      });
+    }
+    function ticketList(uid, modView) {
+      var me = String(uid == null ? '' : uid);
+      return getTickets().then(function (r) {
+        var items = r.items.filter(function (it) { return modView || isMod(me) ? true : (it.status === 'open' || it.by === me); });
+        return { ok: true, value: items };
+      });
+    }
+function execCommand(modId, c) {
       var entry = c.entry || resolveVerb(c.cmd);
       if (!entry) return Promise.resolve({ ack: 'unknown command "' + c.cmd + '" \u2014 try ' + cfg.commandPrefix + ' help' });
+      var gate = cmdGateFor(entry.verb, modId);   // P12: matrix gate first — a gated verb neither runs nor cools down nor counts
+      if (gate) return Promise.resolve({ ack: cmdGateAck(entry.verb, gate) });
       if (entry.cooldownMs) {
         var now = clock.now();
-        if (now - (lastCmdAt[entry.verb] || 0) < entry.cooldownMs) { log('[chloe.cmd] "' + entry.verb + '" suppressed (per-command cooldown)'); return Promise.resolve({}); }
+        if (now - (lastCmdAt[entry.verb] || 0) < entry.cooldownMs) {
+          if (cmdCooldownState()[entry.verb] === 'stall') {
+            stalledCmds[entry.verb] = { modId: modId, c: c, at: now };
+            log('[chloe.cmd] "' + entry.verb + '" stalled (per-command cooldown, runs when it clears)');
+            return Promise.resolve({ ack: entry.verb + ' is cooling down \u2014 queued, it runs when the cooldown clears' });
+          }
+          log('[chloe.cmd] "' + entry.verb + '" suppressed (per-command cooldown)'); return Promise.resolve({});
+        }
         lastCmdAt[entry.verb] = now;
       }
+      if (ABUSE_RISKY.indexOf(entry.verb) >= 0) {
+        return abuseNote(entry.verb, modId).then(function (ab) {
+          if (ab && ab.tripped) return { ack: 'cooling down \u2014 3 risky actions in 10 minutes tripped a hold (see ' + cfg.commandPrefix + ' approvals); try again in a few minutes' };
+          return execCommandApply(entry, modId, c);
+        });
+      }
+      return execCommandApply(entry, modId, c);
+    }
+    function execCommandApply(entry, modId, c) {
       if (typeof entry.handler === 'function') return Promise.resolve(entry.handler(modId, c));
       if (entry.action) {
         if (entry.needsTarget && !c.targetId) return Promise.resolve({ ack: c.cmd + ' needs an @mention of the user' });
@@ -4180,6 +8329,14 @@
           var channelLangTouched = false, channelLangVal = null;   // v0.90.21: a lang default change rides the summary to the queen (cf. engageMode)
           var actPolicyTouched = false, actPolicyVal = null, actGrantsTouched = false, actGrantsVal = null;   // A1/A4: policy + always-grants ride the same path (queen persists in onPoll)
           var modListTouched = false, modListVal = null;   // A7: elevate/demote/undo ride the same path
+          var linkAllowTouched = false, linkAllowVal = null;   // R2: automod allow/unallow rides the same path
+          var inviteBlockTouched = false, inviteBlockVal = null;
+          var karmaTouched = false, karmaVal = null;
+          var starboardTouched = false, starboardVal = null;   // R6: inviteblock on/off/bypass rides the same path
+          var cmdMatrixTouched = false, cmdMatrixVal = null;   // P12: cmds matrix changes ride the same path
+          var cmdCooldownModeTouched = false, cmdCooldownModeVal = null;   // R10: stall-vs-discard mode changes ride the same path
+          var countingTouched = false, countingVal = null;   // P5: counting on/off/base/reset rides the same path
+          var dmSessionTouched = false, dmSessionVal = null, dmForgetTouched = false, dmForgetVal = null;   // DM-2: user-requested DM open/stop rides the same path
           var beatsTouched = false, beatsVal = null, autoModRulesTouched = false, autoModRulesVal = null, procRulesTouched = false, procRulesVal = null;   // A8: a quarantine-release undo restores the live sets it overwrote
           var quarantineTouched = false, quarantineVal = null;   // A8: an undo re-holds released/dropped sets (queen re-stashes in onPoll)
           var dmAcks = [];   // A6/save: {to, text} — delivered via DM first, fail-closed (never falls back to channel)
@@ -4190,6 +8347,9 @@
           chain = chain.then(function () {
             var c = parseCommand(m.content);
             if (c) c.messageId = m.id;   // lets handlers ack the triggering message (e.g. recap's search indicator)
+            // DM-3c: prefix + unknown verb in a DM is a failed command attempt, not chat.
+            // Bot authors stay silent (S4 trust-hardening posture: mayAct gates action).
+            if (!c && cfg.isDM && !isStartupBatch && mayActOnCommand(m.author)) { var dmUn = null; try { dmUn = dmUnknownAck(m.content); } catch (eDU) { dmUn = null; } if (dmUn) { ackSrc.push(m.id); acks.push(dmUn); return; } }
             if (c) {
               // CAMPAIGN item 2 — BOT-DIRECTIVE GATE: a bot author's message may ENGAGE conversationally but may NEVER
               // be acted on as a command/directive (not a mod command, not the open-command path, not do/tools), even if
@@ -4208,13 +8368,16 @@
                 if (fa && !/^me$/i.test(fa) && cfg.factMemory) {   // "forget <a thing>" drops matching facts, keeps the person
                   return forgetFact(m.author.id, fa).then(function (n) { ackSrc.push(m.id); acks.push(n ? ('done \u2014 dropped ' + n + ' thing' + (n === 1 ? '' : 's') + ' I had about you') : ("I wasn\u2019t holding onto anything matching that")); }, function (e) { ackSrc.push(m.id); acks.push('forget hit a snag \u2014 try again in a moment'); log('[chloe.T3] command "forget" failed (' + ((e && e.message) || e) + ') \u2014 batch continues'); });
                 }
-                return Promise.resolve(forgetMe(m.author.id, m.author.username)).then(null, function (e) { ackSrc.push(m.id); acks.push('forget hit a snag \u2014 try again in a moment'); log('[chloe.T3] command "forget" failed (' + ((e && e.message) || e) + ') \u2014 batch continues'); });  // "forget" / "forget me" wipes the person + goes ethereal
+                return abuseNote('forget', m.author.id).then(function (ab) {
+                  if (ab && ab.tripped) { ackSrc.push(m.id); acks.push('cooling down \u2014 3 risky actions in 10 minutes tripped a hold (see ' + cfg.commandPrefix + ' approvals); try again in a few minutes'); return null; }
+                  return Promise.resolve(forgetMe(m.author.id, m.author.username)).then(null, function (e) { ackSrc.push(m.id); acks.push('forget hit a snag \u2014 try again in a moment'); log('[chloe.T3] command "forget" failed (' + ((e && e.message) || e) + ') \u2014 batch continues'); });
+                });  // "forget" / "forget me" wipes the person + goes ethereal (R9 counted)
               }
               if (c.cmd === 'remember') {
                 return Promise.resolve(rememberMe(m.author.id, m.author.username)).then(null, function (e) { ackSrc.push(m.id); acks.push('remember hit a snag \u2014 try again in a moment'); log('[chloe.T3] command "remember" failed (' + ((e && e.message) || e) + ') \u2014 batch continues'); });   // "remember me" lifts ethereal; memory may form again
               }
-              if (c.entry && c.entry.modOnly === false) return execCommand(m.author.id, c).then(function (res) { if (res) { if (res.react) ackReact(m.id, res.react); if (res.channelLangTouched) { channelLangTouched = true; channelLangVal = res.channelLang || null; } if (res.actPolicyTouched) { actPolicyTouched = true; actPolicyVal = res.actPolicy; } if (res.actGrantsTouched) { actGrantsTouched = true; actGrantsVal = res.actGrants; } if (res.modListTouched) { modListTouched = true; modListVal = res.modList; } if (res.beatsTouched) { beatsTouched = true; beatsVal = res.beats; } if (res.autoModRulesTouched) { autoModRulesTouched = true; autoModRulesVal = res.autoModRules; } if (res.procRulesTouched) { procRulesTouched = true; procRulesVal = res.procRules; } if (res.quarantineTouched) { quarantineTouched = true; quarantineVal = res.quarantine; } if (res.dmTo) dmAcks.push({ to: res.dmTo, text: res.dmBody || res.ack }); if (canEmbed && res.embed) embeds.push({ em: res.embed, card: res.thoughtCard === 'cmd' ? THOUGHTCARD_CMD : null }); else if (res.ack) { ackSrc.push(m.id); acks.push(res.ack); } } }, function (e) { ackSrc.push(m.id); acks.push('that ' + c.cmd + ' hit a snag \u2014 try again in a moment'); log('[chloe.T3] command "' + c.cmd + '" failed (' + ((e && e.message) || e) + ') \u2014 batch continues'); });  // open to anyone
-              if (isMod(m.author.id)) return execCommand(m.author.id, c).then(function (res) { if (res) { if (res.react) ackReact(m.id, res.react); if (res.channelLangTouched) { channelLangTouched = true; channelLangVal = res.channelLang || null; } if (res.actPolicyTouched) { actPolicyTouched = true; actPolicyVal = res.actPolicy; } if (res.actGrantsTouched) { actGrantsTouched = true; actGrantsVal = res.actGrants; } if (res.modListTouched) { modListTouched = true; modListVal = res.modList; } if (res.beatsTouched) { beatsTouched = true; beatsVal = res.beats; } if (res.autoModRulesTouched) { autoModRulesTouched = true; autoModRulesVal = res.autoModRules; } if (res.procRulesTouched) { procRulesTouched = true; procRulesVal = res.procRules; } if (res.quarantineTouched) { quarantineTouched = true; quarantineVal = res.quarantine; } if (res.dmTo) dmAcks.push({ to: res.dmTo, text: res.dmBody || res.ack }); if (canEmbed && res.embed) embeds.push({ em: res.embed, card: res.thoughtCard === 'cmd' ? THOUGHTCARD_CMD : null }); else if (res.ack) { ackSrc.push(m.id); acks.push(res.ack); } } }, function (e) { ackSrc.push(m.id); acks.push('that ' + c.cmd + ' hit a snag \u2014 try again in a moment'); log('[chloe.T3] command "' + c.cmd + '" failed (' + ((e && e.message) || e) + ') \u2014 batch continues'); });
+              if (c.entry && c.entry.modOnly === false) return execCommand(m.author.id, c).then(function (res) { if (res) { if (res.react) ackReact(m.id, res.react); if (res.channelLangTouched) { channelLangTouched = true; channelLangVal = res.channelLang || null; } if (res.actPolicyTouched) { actPolicyTouched = true; actPolicyVal = res.actPolicy; } if (res.actGrantsTouched) { actGrantsTouched = true; actGrantsVal = res.actGrants; } if (res.modListTouched) { modListTouched = true; modListVal = res.modList; } if (res.linkAllowTouched) { linkAllowTouched = true; linkAllowVal = res.linkAllow; } if (res.inviteBlockTouched) { inviteBlockTouched = true; inviteBlockVal = res.inviteBlock; } if (res.karmaTouched) { karmaTouched = true; karmaVal = res.karma; } if (res.starboardTouched) { starboardTouched = true; starboardVal = res.starboard; } if (res.beatsTouched) { beatsTouched = true; beatsVal = res.beats; } if (res.autoModRulesTouched) { autoModRulesTouched = true; autoModRulesVal = res.autoModRules; } if (res.procRulesTouched) { procRulesTouched = true; procRulesVal = res.procRules; } if (res.quarantineTouched) { quarantineTouched = true; quarantineVal = res.quarantine; } if (res.cmdMatrixTouched) { cmdMatrixTouched = true; cmdMatrixVal = res.cmdMatrix; } if (res.cmdCooldownModeTouched) { cmdCooldownModeTouched = true; cmdCooldownModeVal = res.cmdCooldownMode; } if (res.countingTouched) { countingTouched = true; countingVal = res.counting; } if (res.dmSessionTouched) { dmSessionTouched = true; dmSessionVal = res.dmSessionTouched; } if (res.dmForgetTouched) { dmForgetTouched = true; dmForgetVal = res.dmForgetTouched; } if (res.dmTo) dmAcks.push({ to: res.dmTo, text: res.dmBody || res.ack }); if (canEmbed && res.embed) embeds.push({ em: res.embed, card: res.thoughtCard === 'cmd' ? THOUGHTCARD_CMD : null }); else if (res.ack) { ackSrc.push(m.id); acks.push(res.ack); } } }, function (e) { ackSrc.push(m.id); acks.push('that ' + c.cmd + ' hit a snag \u2014 try again in a moment'); log('[chloe.T3] command "' + c.cmd + '" failed (' + ((e && e.message) || e) + ') \u2014 batch continues'); });  // open to anyone
+              if (isMod(m.author.id)) return execCommand(m.author.id, c).then(function (res) { if (res) { if (res.react) ackReact(m.id, res.react); if (res.channelLangTouched) { channelLangTouched = true; channelLangVal = res.channelLang || null; } if (res.actPolicyTouched) { actPolicyTouched = true; actPolicyVal = res.actPolicy; } if (res.actGrantsTouched) { actGrantsTouched = true; actGrantsVal = res.actGrants; } if (res.modListTouched) { modListTouched = true; modListVal = res.modList; } if (res.linkAllowTouched) { linkAllowTouched = true; linkAllowVal = res.linkAllow; } if (res.inviteBlockTouched) { inviteBlockTouched = true; inviteBlockVal = res.inviteBlock; } if (res.karmaTouched) { karmaTouched = true; karmaVal = res.karma; } if (res.starboardTouched) { starboardTouched = true; starboardVal = res.starboard; } if (res.beatsTouched) { beatsTouched = true; beatsVal = res.beats; } if (res.autoModRulesTouched) { autoModRulesTouched = true; autoModRulesVal = res.autoModRules; } if (res.procRulesTouched) { procRulesTouched = true; procRulesVal = res.procRules; } if (res.quarantineTouched) { quarantineTouched = true; quarantineVal = res.quarantine; } if (res.cmdMatrixTouched) { cmdMatrixTouched = true; cmdMatrixVal = res.cmdMatrix; } if (res.cmdCooldownModeTouched) { cmdCooldownModeTouched = true; cmdCooldownModeVal = res.cmdCooldownMode; } if (res.countingTouched) { countingTouched = true; countingVal = res.counting; } if (res.dmSessionTouched) { dmSessionTouched = true; dmSessionVal = res.dmSessionTouched; } if (res.dmForgetTouched) { dmForgetTouched = true; dmForgetVal = res.dmForgetTouched; } if (res.dmTo) dmAcks.push({ to: res.dmTo, text: res.dmBody || res.ack }); if (canEmbed && res.embed) embeds.push({ em: res.embed, card: res.thoughtCard === 'cmd' ? THOUGHTCARD_CMD : null }); else if (res.ack) { ackSrc.push(m.id); acks.push(res.ack); } } }, function (e) { ackSrc.push(m.id); acks.push('that ' + c.cmd + ' hit a snag \u2014 try again in a moment'); log('[chloe.T3] command "' + c.cmd + '" failed (' + ((e && e.message) || e) + ') \u2014 batch continues'); });
               log('[chloe.T3] ignoring command from non-mod ' + (m.author.username || m.author.id));
               return;
             }
@@ -4247,12 +8410,36 @@
                 });
               });
             }
+            afkChain = afkChain.then(function () {
+              if (!(countingOn() && !isStartupBatch && m.author && !m.author.bot)) return null;
+              if (stateById[m.author.id] && stateById[m.author.id] !== 'active') return null;
+              if (looksLikeCommand(m.content)) return null;
+              var toks = String(m.content || '').trim().split(/\s+/);
+              if (toks.length !== 1 || !toks[0]) return null;
+              var cb = countingState().base;
+              var cp = parseCounting(toks[0], cb);
+              if (!cp.ok) return null;
+              return getCounting().then(function (cr) {
+                var ca = countingApply(cr, m.author.id, cp.value);
+                return setCounting(ca.rec).then(function () {
+                  if (!ca.ok) {
+                    ackSrc.push(m.id);
+                    acks.push('ruined the count at ' + formatCounting(ca.expected, cb) + ' (' + ca.reason + ') -- back to ' + formatCounting(1, cb));
+                  } else if (ca.milestone) {
+                    ackSrc.push(m.id);
+                    acks.push(formatCounting(ca.streak, cb) + ' -- nice, keep going');
+                  }
+                });
+              });
+            });
+            afkChain = afkChain.then(function () { return queueWatchPings(m, isStartupBatch, dmAcks); });
             return afkChain.then(function () {
             // Auto-mod watches everyone except mods, BEFORE the engagement-suppression gate, so a
             // repeat offender who is already ignored/timed-out still escalates up the strike ladder.
             // Skip only the terminal soft-ban (already maximally handled reversibly — re-moderating is moot).
-            if (autoModEnabled() && !isStartupBatch && !isMod(m.author.id) && stateById[m.author.id] !== 'soft-ban') {
-              var rule = matchAutoMod(m.content);
+            if ((autoModEnabled() || inviteBlockOn()) && !isStartupBatch && !isMod(m.author.id) && stateById[m.author.id] !== 'soft-ban') {
+              var rule = matchAutoMod(contentWithQuoted(m));
+              if (!rule && inviteBlockOn() && !inviteBypassed(m.author.id) && inviteBlockHit(contentWithQuoted(m))) rule = { type: 'domain', pattern: 'discord.gg', action: 'warn', reason: 'invite link (inviteblock)' };   // R6: toggle fallback (rules-first; bypass respected)
               if (rule) {
                 commandAuthors[m.author.id] = true;   // handled — don't also reply/greet this person this batch
                 if (rule.action === 'warn') {   // C1: escalate along the strike ladder
@@ -4331,7 +8518,7 @@
               if (greet.pending && greet.pending.authorId === m.author.id) greet.pending = null;  // replying IS the engagement
               addressedName = m.author.username;
             } else if (gateEnabled() && engageMode === 'normal' && !isStartupBatch) {
-              gate.pending = { messageId: m.id, authorId: m.author.id, authorName: m.author.username, content: contentWithAttach(m), at: now, reactions: summarizeReactions(m) };
+              gate.pending = { messageId: m.id, authorId: m.author.id, authorName: m.author.username, content: contentWithQuoted(m), at: now, reactions: summarizeReactions(m) };
               addrNote(m);   // v0.90.14: say WHY it was not treated as addressed (silent for plain chatter)
             }
             });   // end afkChain.then wrapper
@@ -4388,9 +8575,9 @@
                   }, slot.em).then(function () {}, function () {}));
                 } else outs.push(Promise.resolve(cfg.sendEmbed(cfg.channelId, slot && slot.em ? slot.em : slot)));
               });
-              return Promise.all(outs.map(function (p) { return p.then(function () {}, function () {}); })).then(function () { return { commands: commandCount, channelLangTouched: channelLangTouched, channelLang: channelLangVal, actPolicyTouched: actPolicyTouched, actPolicy: actPolicyVal, actGrantsTouched: actGrantsTouched, actGrants: actGrantsVal, modListTouched: modListTouched, modList: modListVal, beatsTouched: beatsTouched, beats: beatsVal, autoModRulesTouched: autoModRulesTouched, autoModRules: autoModRulesVal, procRulesTouched: procRulesTouched, procRules: procRulesVal, quarantineTouched: quarantineTouched, quarantine: quarantineVal }; });
+              return Promise.all(outs.map(function (p) { return p.then(function () {}, function () {}); })).then(function () { return { commands: commandCount, channelLangTouched: channelLangTouched, channelLang: channelLangVal, actPolicyTouched: actPolicyTouched, actPolicy: actPolicyVal, actGrantsTouched: actGrantsTouched, actGrants: actGrantsVal, modListTouched: modListTouched, modList: modListVal, linkAllowTouched: linkAllowTouched, linkAllow: linkAllowVal, inviteBlockTouched: inviteBlockTouched, inviteBlock: inviteBlockVal, karmaTouched: karmaTouched, karma: karmaVal, starboardTouched: starboardTouched, starboard: starboardVal, beatsTouched: beatsTouched, beats: beatsVal, autoModRulesTouched: autoModRulesTouched, autoModRules: autoModRulesVal, procRulesTouched: procRulesTouched, procRules: procRulesVal, quarantineTouched: quarantineTouched, quarantine: quarantineVal, cmdMatrixTouched: cmdMatrixTouched, cmdMatrix: cmdMatrixVal, cmdCooldownModeTouched: cmdCooldownModeTouched, cmdCooldownMode: cmdCooldownModeVal, countingTouched: countingTouched, counting: countingVal, dmSessionTouched: dmSessionTouched, dmSession: dmSessionVal, dmForgetTouched: dmForgetTouched, dmForget: dmForgetVal }; });
             }
-            return { commands: commandCount, channelLangTouched: channelLangTouched, channelLang: channelLangVal, actPolicyTouched: actPolicyTouched, actPolicy: actPolicyVal, actGrantsTouched: actGrantsTouched, actGrants: actGrantsVal, modListTouched: modListTouched, modList: modListVal, beatsTouched: beatsTouched, beats: beatsVal, autoModRulesTouched: autoModRulesTouched, autoModRules: autoModRulesVal, procRulesTouched: procRulesTouched, procRules: procRulesVal, quarantineTouched: quarantineTouched, quarantine: quarantineVal };
+            return { commands: commandCount, channelLangTouched: channelLangTouched, channelLang: channelLangVal, actPolicyTouched: actPolicyTouched, actPolicy: actPolicyVal, actGrantsTouched: actGrantsTouched, actGrants: actGrantsVal, modListTouched: modListTouched, modList: modListVal, linkAllowTouched: linkAllowTouched, linkAllow: linkAllowVal, inviteBlockTouched: inviteBlockTouched, inviteBlock: inviteBlockVal, karmaTouched: karmaTouched, karma: karmaVal, starboardTouched: starboardTouched, starboard: starboardVal, beatsTouched: beatsTouched, beats: beatsVal, autoModRulesTouched: autoModRulesTouched, autoModRules: autoModRulesVal, procRulesTouched: procRulesTouched, procRules: procRulesVal, quarantineTouched: quarantineTouched, quarantine: quarantineVal, cmdMatrixTouched: cmdMatrixTouched, cmdMatrix: cmdMatrixVal, cmdCooldownModeTouched: cmdCooldownModeTouched, cmdCooldownMode: cmdCooldownModeVal, countingTouched: countingTouched, counting: countingVal, dmSessionTouched: dmSessionTouched, dmSession: dmSessionVal, dmForgetTouched: dmForgetTouched, dmForget: dmForgetVal };
           });
         });
       });
@@ -4418,6 +8605,12 @@
                 log('[chloe.abandon] greeting not sent — ' + p.name + ' was moderated mid-generation');
                 return null;
               }
+            var swGreet = outboundSensitiveHit(String(res.value || ''));
+            if (swGreet) {
+              greet.greeting = false;
+              log('[chloe.abandon] greeting not sent — outbound sensitive word "' + swGreet + '" (refused)');
+              return appendModLog({ at: clock.now(), action: 'sensitive-outbound', reason: 'greeting to ' + p.name + ' refused: ' + swGreet }).then(function () { return null; }, function () { return null; });
+            }
             return Promise.resolve(cfg.send(cfg.channelId, hygiene(String(res.value)))).then(function () {
               p.lastGreetedAt = now; lastActAt = now;
               return userStore().set(partKey(p.id), p).then(function () {
@@ -4461,15 +8654,17 @@
         return l.filter(function (e) { return e && typeof e.at === 'number' && typeof e.class === 'string' && typeof e.verdict === 'string'; }).slice(-ACTLOG_MAX);
       });
     }
-    // Fire-and-forget: the verdict is returned without waiting for the write
-    // (the store never rejects, so this can't produce an unhandled rejection).
+    // Fire-and-forget: the verdict is returned without waiting for the write.
+    // The store CAN reject (F3: stringify/GM failures reject, never throw),
+    // so the tail swallows — a journal write must never fail the action
+    // (record-never-fails; noteAiPass posture).
     function logActDecision(cls, verdict, why) {
       try {
         Promise.resolve(store.get(ACTLOG_KEY)).then(function (l) {
           var list = Array.isArray(l) ? l.filter(function (e) { return e && typeof e.at === 'number'; }) : [];
           list.push({ at: clock.now(), class: String(cls), verdict: String(verdict), why: String(why || '').slice(0, 120) });
           return store.set(ACTLOG_KEY, list.slice(-ACTLOG_MAX));
-        });
+        }).then(function () {}, function () {});
       } catch (e) { log('[chloe.act] journal write failed (' + ((e && e.message) || e) + ')'); }
       return null;
     }
@@ -4519,8 +8714,15 @@
       return Promise.resolve(store.get(BEATS_KEY)).then(function (st) {
         st = (st && typeof st === 'object' && !Array.isArray(st)) ? st : {};
         (Array.isArray(cfg.beats) ? cfg.beats : []).forEach(function (b) {
-          if (!b || !b.id || !b.intervalMs) return;
+          if (!b || !b.id) return;
           var last = Number(st[b.id]) || 0;
+          if (typeof b.cron === 'string' && b.cron.trim()) {   // P15: cron beats show canon + next occurrence
+            var cp = parseCronExpr(b.cron), due = null;
+            if (cp.ok) { var nx = cronNextAfter(cp.fields, now, Number(cfg.timezoneOffsetMins) || 0); due = (nx == null) ? null : Math.max(0, nx - now); }
+            out.beats.push({ id: String(b.id), lastMs: last, dueInMs: due, cron: cp.ok ? cp.canon : String(b.cron).trim() });
+            return;
+          }
+          if (!b.intervalMs) return;
           out.beats.push({ id: String(b.id), lastMs: last, dueInMs: last ? Math.max(0, (last + Number(b.intervalMs)) - now) : 0 });
         });
         return Promise.resolve(store.get(RHYTHM_KEY));
@@ -4606,6 +8808,41 @@
           return true;
         });
       });
+    }
+    // R9: risky-verb attempt counting (titanbot abuseProtection rotated) —
+    // fail-closed anomaly hold. COUNTED kinds are the chat verbs that destroy
+    // or lock out: block (→ purge, irreversible), timeout/softban (mass-action
+    // analogs), forget (self-purge). Panel dispatches (reset/factory-reset/
+    // import) are already two-click armed (ADF R1) and single-operator, so they
+    // are out of scope here. Per (kind, actor): ABUSE_N attempts inside
+    // ABUSE_WINDOW_MS trips — the Nth attempt is REFUSED (never applied), a
+    // hold is filed under the act machinery (visible in approvals), and a
+    // modlog abuse-hold names kind+actor+count. Further attempts in the same
+    // window are refused WITHOUT counting (no indefinite self-extension);
+    // the window slides off old attempts. Transient: no export/import, wiped
+    // with the channel on reset/factory.
+    var ABUSE_KEY = 'abuse:' + cfg.channelId;
+    var ABUSE_N = 3, ABUSE_WINDOW_MS = 600000;
+    var ABUSE_RISKY = ['block', 'timeout', 'softban'];
+    function abuseNote(kind, actor) {
+      var who = String(actor == null ? 'unknown' : actor), now = clock.now();
+      return Promise.resolve(store.get(ABUSE_KEY)).then(function (l) {
+        var list = Array.isArray(l) ? l : [];
+        var fresh = list.filter(function (e) { return e && (now - (e.at || 0)) < ABUSE_WINDOW_MS; }).slice(-49);
+        var mine = fresh.filter(function (e) { return e.kind === kind && e.actor === who; });
+        if (mine.length >= ABUSE_N) return { ok: true, tripped: true, count: mine.length };   // still hot: refuse, don't count
+        fresh.push({ kind: kind, actor: who, at: now });
+        var count = mine.length + 1;
+        if (count < ABUSE_N) return Promise.resolve(store.set(ABUSE_KEY, fresh)).then(function () { return { ok: true, tripped: false, count: count }; });
+        return Promise.resolve(store.set(ABUSE_KEY, fresh)).then(function () {
+          log('[chloe.abuse] ' + kind + ' by ' + who + ' tripped the anomaly hold (' + count + ' in 10m) — attempt refused');
+          return appendModLog({ at: now, byModId: who, action: 'abuse-hold', reason: kind + ' x' + count + ' in 10m by ' + who }).then(function () {
+            return holdAct('abuse', count + ' risky ' + kind + ' attempts in 10m by ' + who);
+          }, function () { return holdAct('abuse', count + ' risky ' + kind + ' attempts in 10m by ' + who); }).then(function () {
+            return { ok: true, tripped: true, count: count };
+          });
+        });
+      }, function () { return { ok: true, tripped: false, count: 0 }; });   // read failed: fail OPEN (never block mods on a store hiccup)
     }
     function approveAct(idOrAll, always, by) {
       var now = clock.now();
@@ -5065,6 +9302,115 @@
     // #12: scheduled proactive beats. Interval-based (last_run + intervalMs), heavily activity-gated:
     // never to a dead room, never during lockdown, never while replying/painting, at most one per poll,
     // with a global min gap. A beat is seeded (not fired) the first time it's seen so nothing fires at boot.
+    // P15: a beat may carry cron: "min hr dom mon dow" (5 fields, no seconds, numbers only) INSTEAD of
+    // intervalMs — cron wins when present + valid; missed slots never backlog (at most one fire per poll,
+    // catch-up only within the last 24h). Invalid cron = inert beat + one warn log (setBeats refuses them).
+    var CRON_RANGES = [{ lo: 0, hi: 59 }, { lo: 0, hi: 23 }, { lo: 1, hi: 31 }, { lo: 1, hi: 12 }, { lo: 0, hi: 7 }];
+    var CRON_FIELD_NAMES = ['min', 'hr', 'dom', 'mon', 'dow'];
+    var CRON_FULL = [60, 24, 31, 12, 7];   // value counts of a '*' field (dow 7 folds to 0, so 7)
+    function parseCronField(part, lo, hi) {
+      var vals = {}, ok = true;
+      function add(n) { n = Math.round(n); if (!isFinite(n) || n < lo || n > hi) { ok = false; return; } vals[n] = true; }
+      var segs = String(part == null ? '' : part).split(',');
+      if (!segs.length) return { ok: false };
+      for (var s = 0; s < segs.length; s++) {
+        var seg = segs[s].trim(), step = 1, range = seg, sl = seg.indexOf('/');
+        if (!seg) { ok = false; break; }
+        if (sl >= 0) {
+          range = seg.slice(0, sl); step = Number(seg.slice(sl + 1));
+          if (!isFinite(step) || Math.floor(step) !== step || step < 1) { ok = false; break; }
+        }
+        var a = lo, b = hi;
+        if (range !== '*') {
+          var dash = range.indexOf('-');
+          if (dash >= 0) {
+            a = Number(range.slice(0, dash)); b = Number(range.slice(dash + 1));
+            if (!isFinite(a) || !isFinite(b) || Math.floor(a) !== a || Math.floor(b) !== b || a > b) { ok = false; break; }
+          } else {
+            if (range === '') { ok = false; break; }
+            a = b = Number(range);
+            if (!isFinite(a) || Math.floor(a) !== a) { ok = false; break; }
+          }
+        }
+        if (a < lo || b > hi) { ok = false; break; }
+        for (var n = a; n <= b; n += step) add(n);
+        if (!ok) break;
+      }
+      if (!ok) return { ok: false };
+      var out = Object.keys(vals).map(Number).sort(function (x, y) { return x - y; });
+      if (!out.length) return { ok: false };
+      return { ok: true, values: out };
+    }
+    function parseCronExpr(text) {
+      var parts = String(text == null ? '' : text).trim().split(/\s+/).filter(Boolean);
+      if (parts.length !== 5) return userError('bad-cron', { kind: 'count', got: parts.length });
+      var fields = [], canonFields = [];
+      for (var i = 0; i < 5; i++) {
+        if (/[a-zA-Z]/.test(parts[i])) return userError('bad-cron', { kind: 'letters', field: CRON_FIELD_NAMES[i], value: parts[i] });
+        var r = parseCronField(parts[i], CRON_RANGES[i].lo, CRON_RANGES[i].hi);
+        if (!r.ok) return userError('bad-cron', { kind: 'bad', field: CRON_FIELD_NAMES[i], value: parts[i] });
+        var vals = r.values;
+        if (i === 4 && vals.indexOf(7) >= 0) { vals = vals.filter(function (n) { return n !== 7; }); if (vals.indexOf(0) < 0) vals.push(0); vals.sort(function (x, y) { return x - y; }); }
+        fields.push(vals);
+        var lo = CRON_RANGES[i].lo, hi = (i === 4 ? 6 : CRON_RANGES[i].hi), cf;
+        if (vals.length >= CRON_FULL[i]) cf = '*';
+        else {
+          var d = (vals.length > 1) ? (vals[1] - vals[0]) : 1, prog = true;
+          for (var k = 2; k < vals.length; k++) if (vals[k] - vals[k - 1] !== d) { prog = false; break; }
+          if (!prog) cf = vals.join(',');
+          else if (vals.length === 1) cf = String(vals[0]);
+          else if (d === 1) cf = vals[0] + '-' + vals[vals.length - 1];
+          else if (vals[0] === lo && vals[vals.length - 1] + d > hi) cf = '*/' + d;
+          else cf = vals[0] + '-' + vals[vals.length - 1] + '/' + d;
+        }
+        canonFields.push(cf);
+      }
+      return { ok: true, fields: fields, canon: canonFields.join(' ') };
+    }
+    function cronWallParts(bucketMs, offMin) {
+      var d = new Date(bucketMs + (Number(offMin) || 0) * 60000);
+      return { mi: d.getUTCMinutes(), hr: d.getUTCHours(), dom: d.getUTCDate(), mon: d.getUTCMonth() + 1, dow: d.getUTCDay() };
+    }
+    function cronMatch(fields, bucketMs, offMin) {
+      var w = cronWallParts(bucketMs, offMin);
+      var vals = [w.mi, w.hr, w.dom, w.mon, w.dow];
+      function narrow(i) { return fields[i].length < CRON_FULL[i]; }
+      function hit(i) { return fields[i].indexOf(vals[i]) >= 0; }
+      if (narrow(2) && narrow(4)) { if (!(hit(2) || hit(4))) return false; }   // Vixie OR: both restricted → either fires
+      else { if (narrow(2) && !hit(2)) return false; if (narrow(4) && !hit(4)) return false; }
+      if (narrow(0) && !hit(0)) return false;
+      if (narrow(1) && !hit(1)) return false;
+      if (narrow(3) && !hit(3)) return false;
+      return true;
+    }
+    function cronFireBucket(fields, stateMs, nowMs, offMin) {
+      function floorMin(ms) { return Math.floor(ms / 60000) * 60000; }
+      var end = floorMin(nowMs);
+      var start = Math.max(floorMin(stateMs), end - 1439 * 60000);
+      for (var m = start + 60000; m <= end; m += 60000) {
+        if (cronMatch(fields, m, offMin)) return m;
+      }
+      return null;
+    }
+    function cronNextAfter(fields, afterMs, offMin) {
+      function floorMin(ms) { return Math.floor(ms / 60000) * 60000; }
+      var m = floorMin(afterMs) + 60000;
+      for (var i = 0; i < 525600; i++, m += 60000) {
+        if (cronMatch(fields, m, offMin)) return m;
+      }
+      return null;
+    }
+    function cronBeatDue(beat, stateMs, nowMs, offMin) {
+      var raw = (beat && typeof beat.cron === 'string') ? beat.cron : '';
+      if (!raw.trim()) return { wait: true, reason: 'no-cron' };
+      var p = parseCronExpr(raw);
+      if (!p.ok) return { wait: true, reason: 'bad-cron: ' + p.reason };
+      if (stateMs == null) return { seed: true };
+      var bucket = cronFireBucket(p.fields, stateMs, nowMs, (offMin == null) ? 0 : offMin);
+      if (bucket != null) return { fire: true, bucket: bucket, canon: p.canon };
+      return { wait: true, reason: 'no unserved occurrence' };
+    }
+    var cronBadLogged = {};
     function beatsEnabled() { return Array.isArray(cfg.beats) && cfg.beats.length > 0; }
     function pickBeatText(b) {
       if (b.texts && b.texts.length) return String(b.texts[Math.floor(Math.random() * b.texts.length)]);
@@ -5082,7 +9428,18 @@
           var lastActivity = rh && rh.lastActivity;
           var fired = null;
           for (var i = 0; i < cfg.beats.length; i++) {
-            var b = cfg.beats[i]; if (!b || !b.id || !b.intervalMs) continue;
+            var b = cfg.beats[i]; if (!b || !b.id) continue;
+            if (typeof b.cron === 'string' && b.cron.trim()) {   // P15: cron beats (cron wins over intervalMs)
+              var cd = cronBeatDue(b, (state[b.id] == null ? null : state[b.id]), now, Number(cfg.timezoneOffsetMins) || 0);
+              if (cd.reason && cd.reason.indexOf('bad-cron') === 0) {
+                if (!cronBadLogged[b.id]) { cronBadLogged[b.id] = true; log('[chloe.beat] beat "' + b.id + '" has a bad cron ("' + b.cron + '") — inert until fixed (' + cd.reason + ')'); }
+                continue;
+              }
+              if (cd.seed) { state[b.id] = now; continue; }            // seed, don't fire on first sight
+              if (!cd.fire) continue;                                   // nothing unserved
+              fired = b; break;
+            }
+            if (!b.intervalMs) continue;
             if (state[b.id] == null) { state[b.id] = now; continue; }            // seed, don't fire on first sight
             if (now - state[b.id] < b.intervalMs) continue;                       // interval not elapsed
             var win = (b.activeWithinMs != null) ? b.activeWithinMs : (cfg.beatActiveWithinMs || 0);
@@ -5100,6 +9457,13 @@
           return store.set(BEATS_KEY, state).then(function () {
             function deliver(text) {
               if (!text || typeof cfg.send !== 'function') return null;
+              var swBeat = outboundSensitiveHit(text);
+              if (swBeat) {
+                log('[chloe.abandon] beat "' + fired.id + '" not sent — outbound sensitive word "' + swBeat + '" (held for review)');
+                return appendModLog({ at: clock.now(), action: 'sensitive-outbound', reason: 'beat "' + fired.id + '" held: ' + swBeat }).then(function () {
+                  return holdAct('beats', 'sensitive-outbound: ' + swBeat).then(function () { return null; });
+                }, function () { return holdAct('beats', 'sensitive-outbound: ' + swBeat).then(function () { return null; }); });
+              }
               indicateTyping();
               return Promise.resolve(cfg.send(cfg.channelId, text)).then(function () {
                 lastActAt = clock.now();
@@ -5159,6 +9523,14 @@
           }).then(function (r) {
             var text = (r && r.ok) ? hygiene(String(r.value || '').trim()) : '';
             if (!text) { reply.replying = false; if (typeof cfg.releaseSend === 'function') cfg.releaseSend('text'); return noteLullDiag('nothing', 'brain empty').then(function () { return null; }); }
+            var swLull = outboundSensitiveHit(text);
+            if (swLull) {
+              reply.replying = false; if (typeof cfg.releaseSend === 'function') cfg.releaseSend('text');
+              log('[chloe.abandon] lull filler not sent — outbound sensitive word "' + swLull + '" (held for review)');
+              return appendModLog({ at: clock.now(), action: 'sensitive-outbound', reason: 'lull held: ' + swLull }).then(function () {
+                return holdAct('lull', 'sensitive-outbound: ' + swLull);
+              }, function () { return holdAct('lull', 'sensitive-outbound: ' + swLull); }).then(function () { return noteLullDiag('held', 'sensitive-outbound: ' + swLull); }).then(function () { return null; });
+            }
             // commit-point revalidation: did the room wake up while it was composing?
             return Promise.resolve(store.get(RHYTHM_KEY)).then(function (rh2) {
               if (lullEpoch !== deferGen || (rh2 && rh2.lastActivity > lullStartedAt)) {
@@ -5180,6 +9552,15 @@
       });
     }
 
+    // P19: check-in body composer (pure, headless-testable). Ping on = the native
+    // <@id> mention prefix; off = the absentee's display name, or bare text when
+    // the name is empty. Fail-safe: every part stringified, never throws.
+    function checkinBody(pingOn, userId, userName, text) {
+      var t = String(text == null ? '' : text);
+      if (pingOn) return '<@' + String(userId == null ? '' : userId) + '> ' + t;
+      var nm = String(userName == null ? '' : userName);
+      return nm ? (nm + ': ' + t) : t;
+    }
     // Favorite-user check-in: scan the roster for someone it's interacted with a lot who's been
     // absent for days, and post a warm "haven't seen you" — @mentioning them (the output gate
     // decides whether that actually pings). Discord-paced: absence in days, throttled per-user (~2wk)
@@ -5237,7 +9618,15 @@
             }).then(function (r) {
               var text = (r && r.ok) ? hygiene(String(r.value || '').trim()) : '';
               if (!text) { reply.replying = false; if (typeof cfg.releaseSend === 'function') cfg.releaseSend('text'); return noteCheckinDiag('nothing', 'brain empty').then(function () { return null; }); }
-              var body = '<@' + best.id + '> ' + text;   // the mention only actually pings if the gate allows it
+              var swCheckin = outboundSensitiveHit(text);
+              if (swCheckin) {
+                reply.replying = false; if (typeof cfg.releaseSend === 'function') cfg.releaseSend('text');
+                log('[chloe.abandon] check-in not sent — outbound sensitive word "' + swCheckin + '" (held for review)');
+                return appendModLog({ at: clock.now(), action: 'sensitive-outbound', reason: 'check-in on ' + best.name + ' held: ' + swCheckin }).then(function () {
+                  return holdAct('checkins', 'sensitive-outbound: ' + swCheckin);
+                }, function () { return holdAct('checkins', 'sensitive-outbound: ' + swCheckin); }).then(function () { return noteCheckinDiag('held', 'sensitive-outbound: ' + swCheckin); }).then(function () { return null; });
+              }
+              var body = checkinBody(cfg.checkinPing !== false, best.id, best.name, text);   // P19: mention only when the at-sender toggle is on
               // commit-point revalidation: did they come back while it was composing? A
               // “haven't seen you in a while” landing mid-conversation is the worst kind of stale.
               return Promise.resolve(userStore().get(partKey(best.id))).then(function (pp2) {
@@ -6067,6 +10456,37 @@
     function newsOwnSig(text) {
       return String(text || '').replace(/https?:\/\/\S+/gi, '').replace(/\s+/g, ' ').trim().slice(0, 160);
     }
+    // Dependabot R-B: outbound fetch observe-mode (rotated from proxy egress
+    // allowlist — observe/enforce split, exact-host-only, fail-open). Records
+    // the exact host of every outbound fetch (page reads, query-tool fetches,
+    // news feeds, attachment reads) into a bounded in-memory first-seen map;
+    // a FIRST-seen host emits one modlog `egress` entry (safety visibility —
+    // fail-open logged like other unmapped actions). Repeats only bump count.
+    // `cfg.egressObserve === false` is the kill-switch (default observe ON;
+    // no wiring/panel/backup surface). Never throws, never rejects.
+    var egressSeen = {}, EGRESS_SEEN_MAX = 200;
+    function egressHost(url) {
+      var m = /^\s*https?:\/\/([^/:?#\s]+)/i.exec(String(url == null ? '' : url));
+      if (!m) return '';
+      var h = m[1].toLowerCase();
+      if (!/^[a-z0-9.-]+$/.test(h) && !/^\[[0-9a-f:.]+\]$/.test(h)) return '';
+      return h;
+    }
+    function noteEgress(url) {
+      try {
+        if (cfg.egressObserve === false) return null;
+        var h = egressHost(url);
+        if (!h) return null;
+        var e = egressSeen[h];
+        if (!e) {
+          if (Object.keys(egressSeen).length >= EGRESS_SEEN_MAX) return null;   // bounded: first-seen kept
+          e = egressSeen[h] = { firstAt: clock.now(), count: 0 };
+          try { Promise.resolve(appendModLog({ at: clock.now(), action: 'egress', reason: 'first fetch to ' + h.slice(0, 120) })).then(null, function () {}); } catch (eM) {}
+        }
+        e.count++;
+        return h;
+      } catch (e) { return null; }
+    }
     // Fetch chain: robots -> sitemap (one index level) -> parse + filter — or,
     // when the site is a direct URL (feed or sitemap, not a bare root), fetch
     // it as-is (RSS/Atom via newsParseFeedItems, sitemap via newsParseItems).
@@ -6075,6 +10495,7 @@
       if (typeof cfg.fetchText !== 'function') return Promise.resolve({ error: 'fetch unavailable' });
       var site = String((feed && feed.site) || '').replace(/\/+$/, '');
       if (!/^https?:\/\//i.test(site)) return Promise.resolve({ error: 'bad site url' });
+      try { noteEgress(site); } catch (eNE) {}   // R-B observe
       var fid = (feed && feed.id) || site;
       function fail(why) { log('[chloe.news] feed "' + fid + '" skipped (' + why + ')'); return { error: why }; }
       function finish(got) {
@@ -6104,6 +10525,7 @@
         var first = newsPickSitemap(maps);
         if (!first) return fail('no usable sitemap');
         // One index level: if the pick is a sitemapindex, take its best child.
+        try { noteEgress(first); } catch (eNE) {}   // R-B observe
         return Promise.resolve(cfg.fetchText(first)).then(function (r2) {
           if (!r2 || !r2.ok || !r2.value) return fail('sitemap unreachable' + ((r2 && r2.reason) ? ' (' + r2.reason + ')' : ''));
           var child = null;
@@ -6116,6 +10538,7 @@
             }
             child = newsPickSitemap(kids);
             if (!child) return fail('index has no usable child');
+            try { noteEgress(child); } catch (eNE) {}   // R-B observe
             return Promise.resolve(cfg.fetchText(child)).then(function (r3) {
               if (!r3 || !r3.ok || !r3.value) return fail('news sitemap unreachable' + ((r3 && r3.reason) ? ' (' + r3.reason + ')' : ''));
               return { xml: r3.value, via: child };
@@ -6137,8 +10560,8 @@
         return newsComposeText(feed, got.items, feed.maxItems).then(function (composed) {
           if (!composed || !composed.text) return { error: 'compose failed' };
           var posted = (composed.posted && composed.posted.length) ? composed.posted : got.items.slice(0, n);
-          return { feed: feed, text: composed.text, urls: posted.map(function (x) { return x.url; }),
-                   items: posted.map(function (x) { return { title: String(x.title || x.url).slice(0, 160), url: x.url, audio: String(x.audio || ''), duration: String(x.duration || ''), desc: String(x.desc || '').slice(0, 300) }; }),
+          return { feed: feed, text: neutralizePings(composed.text), urls: posted.map(function (x) { return x.url; }),
+                   items: posted.map(function (x) { return { title: neutralizePings(String(x.title || x.url).slice(0, 160)), url: x.url, audio: String(x.audio || ''), duration: String(x.duration || ''), desc: neutralizePings(String(x.desc || '').slice(0, 300)) }; }),
                    voice: composed.voice || 'classic' };
         });
       });
@@ -6276,6 +10699,13 @@
       return actGate('news').then(function (gate) {
         if (gate === 'hold') return holdAct('news', 'rollup from ' + (f.name || f.id)).then(function () { return { held: true }; });
         if (gate !== 'go') return { denied: true };   // deny: lastRun untouched, stays due (queue entries stay queued)
+        var swNews = outboundSensitiveHit(out.text);
+        if (swNews) {
+          log('[chloe.abandon] rollup from "' + (f.name || f.id) + '" not sent — outbound sensitive word "' + swNews + '" (held for review)');
+          return appendModLog({ at: clock.now(), action: 'sensitive-outbound', reason: 'rollup from ' + (f.name || f.id) + ' held: ' + swNews }).then(function () {
+            return holdAct('news', 'sensitive-outbound: ' + swNews);
+          }, function () { return holdAct('news', 'sensitive-outbound: ' + swNews); }).then(function () { return { held: true }; });
+        }
         // go: consume the urls into seen (a hold/deny above never touches seen,
         // so an approved hold re-fetches the same stories instead of losing them)
         var rec = st.byFeed[f.id] || { lastRun: 0, seen: [] };
@@ -6889,6 +11319,7 @@
           var fchain = Promise.resolve();
           list.forEach(function (f) {
             fchain = fchain.then(function () {
+              try { noteEgress(f && f.url); } catch (eNE) {}   // R-B observe
               return Promise.resolve(cfg.fetchAttachmentText(f)).then(function (r) {
                 if (r && r.ok && r.value) { got.push({ filename: f.filename, text: String(r.value) }); expanded++; }
                 else log('[chloe.attach] unreadable "' + f.filename + '" (' + ((r && r.reason) || 'no fetch') + ') — replying on text alone');
@@ -7288,8 +11719,13 @@
                   if (t3 && t3.modListTouched && Array.isArray(t3.modList)) { summary.modListTouched = true; summary.modList = t3.modList; }   // A7: a !chloe elevate/demote/undo changed it
                   if (t3 && t3.beatsTouched && (t3.beats === null || Array.isArray(t3.beats))) { summary.beatsTouched = true; summary.beats = t3.beats; }   // A8: queen persists (onPoll)
                   if (t3 && t3.autoModRulesTouched && (t3.autoModRules === null || Array.isArray(t3.autoModRules))) { summary.autoModRulesTouched = true; summary.autoModRules = t3.autoModRules; }
+                  if (t3 && t3.linkAllowTouched && Array.isArray(t3.linkAllow)) { summary.linkAllowTouched = true; summary.linkAllow = t3.linkAllow; }   // R2: queen persists (onPoll)
+                  if (t3 && t3.inviteBlockTouched && t3.inviteBlock && typeof t3.inviteBlock === 'object') { summary.inviteBlockTouched = true; summary.inviteBlock = t3.inviteBlock; }   // R6: queen persists (onPoll)
                   if (t3 && t3.procRulesTouched && (t3.procRules === null || Array.isArray(t3.procRules))) { summary.procRulesTouched = true; summary.procRules = t3.procRules; }
                   if (t3 && t3.quarantineTouched) { summary.quarantineTouched = true; summary.quarantine = t3.quarantine; }   // A8: re-hold released/dropped sets
+                  if (t3 && t3.cmdMatrixTouched && t3.cmdMatrix && typeof t3.cmdMatrix === 'object') { summary.cmdMatrixTouched = true; summary.cmdMatrix = t3.cmdMatrix; }   // P12: queen persists (onPoll)
+                  if (t3 && t3.cmdCooldownModeTouched && t3.cmdCooldownMode && typeof t3.cmdCooldownMode === 'object') { summary.cmdCooldownModeTouched = true; summary.cmdCooldownMode = t3.cmdCooldownMode; }   // R10: queen persists (onPoll)
+                  if (t3 && t3.countingTouched && t3.counting && typeof t3.counting === 'object') { summary.countingTouched = true; summary.counting = t3.counting; }   // P5: queen persists (onPoll)
                   var imageJob = speakOn ? kickImage() : null;   // fire-and-forget: image broker threads with text; never blocks the loop
                   if (imageJob) summary.imageJob = imageJob;
                   summary.engageMode = engageMode;
@@ -7300,7 +11736,12 @@
                   // awaited so the poll resolves only once it's done (every harness relies on this). With
                   // backgroundText on, it's fire-and-forget (exposed as summary.textJob) so a long
                   // generation never stalls the poll loop — the per-lane locks still prevent overlap.
-                  var textLane = reminderJob.then(function () { return speakOn ? processReply() : null; }).then(function (replied) {
+                  var giveawayJob = reminderJob.then(function () { return speakOn ? processGiveawayExpiry() : null; }).then(function (gr) { if (gr && gr.fired) summary.giveaway = gr; });   // P6: post winners when a giveaway lapses (nobody typed a verb)
+                   var quipJob = giveawayJob.then(function () { return speakOn ? processQuipExpiry() : null; }).then(function (qr) { if (qr && qr.fired) summary.quip = qr; });   // G2: post quip results / cancel stale rounds (nobody typed a verb)
+                  var blatherJob = quipJob.then(function () { return speakOn ? processBlatherExpiry() : null; }).then(function (br) { if (br && br.fired) summary.blather = br; });   // G3: post blather results / cancel stale rounds (nobody typed a verb)
+                  var airlockJob = blatherJob.then(function () { return speakOn ? processAirlockExpiry() : null; }).then(function (ar) { if (ar && ar.fired) summary.airlock = ar; });   // G4: post airlock results / cancel stale tables (nobody typed a verb)
+                  var stallJob = airlockJob.then(function () { return speakOn ? sweepStalledCommands() : null; }).then(function (sr) { if (sr && sr.swept) summary.stalled = sr.swept; return null; });   // R10: run stalled cooldown verbs once their window clears
+                  var textLane = stallJob.then(function () { return speakOn ? processReply() : null; }).then(function (replied) {
                     if (replied) summary.replied = replied;
                     return speakOn ? processGate() : null;
                   }).then(function (acted) {
@@ -7515,7 +11956,26 @@
               if (stale.keepPending) return null;     // leave the pending record: resume-once belongs to the successor
               return Promise.resolve(store.del(PENDING_KEY)).then(function () { return null; });
             }
-            return Promise.resolve(cfg.send(cfg.channelId, text, Object.assign({ toUser: p.authorId }, (cfg.replyReference !== false && p.messageId) ? { replyTo: p.messageId } : {}))).then(function () {
+            var swReply = outboundSensitiveHit(text);
+            if (swReply) {
+              dropReplyLock(claimEpoch);
+              clearAck(p.messageId, cfg.ackWorkingEmoji);
+              if (typeof cfg.releaseSend === 'function') cfg.releaseSend('text');
+              log('[chloe.abandon] reply not sent — outbound sensitive word "' + swReply + '" (refused)');
+              scheduleTextChain();
+              return appendModLog({ at: clock.now(), action: 'sensitive-outbound', reason: 'reply to ' + (p.authorName || p.authorId) + ' refused: ' + swReply }).then(function () {
+                return Promise.resolve(store.del(PENDING_KEY)).then(function () { return null; });
+              }, function () { return Promise.resolve(store.del(PENDING_KEY)).then(function () { return null; }); });
+            }
+            var sendOpts = Object.assign({ toUser: p.authorId }, (cfg.replyReference !== false && p.messageId) ? { replyTo: p.messageId } : {});
+            var imgPlan = longTextPlan(text);   // P16: over-threshold replies post as a rendered image card
+            var sendJob = (imgPlan.post === 'image')
+              ? Promise.resolve().then(function () { return cfg.renderLongText(text); }).then(function (url) {
+                  if (typeof url !== 'string' || url.indexOf('data:image/') !== 0) return cfg.send(cfg.channelId, text, sendOpts);
+                  return cfg.sendImage(cfg.channelId, url, longTextCaption(text));
+                }, function (e) { log('[chloe.T1] long-text render failed, sending text (' + ((e && e.message) || e) + ')'); return cfg.send(cfg.channelId, text, sendOpts); })
+              : Promise.resolve(cfg.send(cfg.channelId, text, sendOpts));
+            return sendJob.then(function () {
             var t = clock.now();
             lastActAt = t; lastReplyAt[p.authorId] = t;
             var lrKeys = Object.keys(lastReplyAt);   // bound the per-author map (in-memory leak class)
@@ -7523,6 +11983,7 @@
             dropReplyLock(claimEpoch);
             clearAck(p.messageId, cfg.ackWorkingEmoji);
             rememberReply(text);
+            try { noteReplyConflict(p.authorId, text); } catch (eRC) {}   // AV-R5: reply-side consistency record — never blocks the send, fail-open
             dispatchModelTools(r, p);   // model tool-loop: fire any safe tools the brain emitted (page already stripped them from `text`); fail-open, whitelist-gated
             if (cfg.feedbackLearning) {   // DESIGN-feedback: remember this reply's style, awaiting a continuation/reaction signal
               lastReplyStyle = styleOf(text);
@@ -7645,6 +12106,8 @@
         // this isn't worth chiming in on. One voice, fewer Perchance calls.
         var pf = (typeof cfg.volunteerPrefilter === 'function') ? cfg.volunteerPrefilter(g, ring) : volunteerPrefilter(g, ring);
         if (pf && pf.skip) { gate.pending = null; log('[chloe.T2] prefilter skip (' + pf.why + ') — no judge call'); return null; }
+        var vd = volunteerGateDecision(volunteerState(), g.authorId, isMod(g.authorId), (typeof cfg.random === 'function' ? cfg.random() : Math.random()));
+        if (!vd.ok) { gate.pending = null; log('[chloe.T2] volunteer ' + (/whitelist/.test(vd.why) ? 'whitelist' : 'probability') + ' skip (' + vd.why + ') — no judge call'); return null; }
         gate.pending = null;
         reply.replying = true; reply.startedAt = clock.now();     // reuse the single action lock
         var heldCtx = null;
@@ -7779,6 +12242,19 @@
     // stutter, an unbalanced code fence, and a clearly-incomplete dangling tail. Each step is no-op-safe
     // and NEVER empties a valid reply. Idempotent. opts.names = its name + aliases (only those + generic
     // speaker labels are stripped, so mid-message colons survive).
+    // Dependabot R-C: mass-mention neutralizer (rotated from core
+    // message_builder/link_and_mention_sanitizer — sanitize ingested content
+    // BEFORE it can be reposted). The transcript keeps literal @everyone/@here
+    // (scrubDiscordTokens/resolveRefs map only <> forms; R11 quotedText passes
+    // raw) and cleanReply never neutralized — so a brain echo of a planted
+    // mass-mention would ping the room. Mass mentions are NEVER legitimate
+    // bot output: neutralize to `@ everyone` / `@ here` (the existing
+    // watch/style convention), case-insensitive. <> mention forms, invite
+    // links and bare "everyone" are deliberately untouched (documented
+    // boundary — follow-up candidates, not this item). Idempotent, never empties.
+    function neutralizePings(text) {
+      return String(text == null ? '' : text).replace(/@(everyone|here)/gi, function (m, w) { return '@ ' + String(w).toLowerCase(); });
+    }
     function cleanReply(text, opts) {
       opts = opts || {};
       var s = String(text == null ? '' : text);
@@ -7812,6 +12288,9 @@
       var fences = (s.match(/```/g) || []).length;
       if (fences % 2 === 1) s = s.replace(/\s*$/, '') + '\n```';
       s = s.replace(/^\s+|\s+$/g, '');
+      // 5) R-C: neutralize mass mentions (ingested @everyone/@here the brain
+      //    echoes would otherwise ping the room). Never empties (same length class).
+      s = neutralizePings(s);
       return s || original;   // absolute guard: never return empty for a non-empty input
     }
     // ---- self-knowledge (DESIGN-selfknow.md): one grounding line built from its own config ---------
@@ -7869,7 +12348,10 @@
     var ctxProviders = [];
     var ctxProviderWarned = {};
     function registerProvider(p) {
-      if (p && p.id && typeof p.gather === 'function' && typeof p.priority === 'number') ctxProviders.push(p);
+      if (p && p.id && typeof p.gather === 'function' && typeof p.priority === 'number') {
+        if (!p.lane) p.lane = 'misc';   // AV-R1: every provider sits in a budget lane
+        ctxProviders.push(p);
+      }
     }
     function gatherInjections(gctx) {
       gctx = gctx || {};
@@ -7884,6 +12366,12 @@
             return { id: inj.id || p.id, text: text,
                      priority: (typeof inj.priority === 'number') ? inj.priority : p.priority,
                      tokens: (typeof inj.tokens === 'number') ? inj.tokens : estimateTokens(text),
+                     lane: inj.lane || p.lane || 'misc',
+                     summary: (typeof inj.summary === 'string' && inj.summary) ? inj.summary : null,
+                     summaryTokens: (typeof inj.summaryTokens === 'number') ? inj.summaryTokens : null,
+                     bullet: (typeof inj.bullet === 'string' && inj.bullet) ? inj.bullet : null,
+                     bulletTokens: (typeof inj.bulletTokens === 'number') ? inj.bulletTokens : null,
+                     touch: inj.touch || null,
                      __i: i };
           })
           .catch(function (e) {
@@ -7897,12 +12385,29 @@
         var reserve = gctx.reserve || 0;
         var floor = gctx.minTranscriptTokens != null ? gctx.minTranscriptTokens : (cfg.minTranscriptTokens || 200);
         var admitted = [], dropped = [], spent = 0;
+        // AV-R1: per-lane budgets + degrade full->summary->bullet instead of dropping.
+        // No laneBudgets and no degraded forms = today's admission exactly.
+        var laneBudgets = gctx.laneBudgets || cfg.laneBudgets || {};
+        var laneSpent = {};
         cands.forEach(function (c) {
-          if (reserve + spent + c.tokens + floor <= budget) { admitted.push(c); spent += c.tokens; }
-          else { dropped.push(c); log('[chloe.ctx] dropped injection "' + c.id + '" (' + c.tokens + ' tok, band ' + c.priority + ') — budget pressure'); }
+          var lane = c.lane || 'misc';
+          var rawCap = laneBudgets ? laneBudgets[lane] : null;
+          var cap = (rawCap != null && isFinite(Number(rawCap)) && Number(rawCap) >= 0) ? Number(rawCap) : Infinity;
+          var forms = [{ text: c.text, tokens: c.tokens, form: 'full' }];
+          if (c.summary) forms.push({ text: c.summary, tokens: (c.summaryTokens != null ? c.summaryTokens : estimateTokens(c.summary)), form: 'summary' });
+          if (c.bullet) forms.push({ text: c.bullet, tokens: (c.bulletTokens != null ? c.bulletTokens : estimateTokens(c.bullet)), form: 'bullet' });
+          var placed = null;
+          for (var fi = 0; fi < forms.length; fi++) {
+            var f = forms[fi];
+            if (reserve + spent + f.tokens + floor <= budget && (laneSpent[lane] || 0) + f.tokens <= cap) { placed = f; break; }
+          }
+          if (!placed) { dropped.push(c); log('[chloe.ctx] dropped injection "' + c.id + '" (' + c.tokens + ' tok, band ' + c.priority + ', lane ' + lane + ') — budget pressure'); return; }
+          if (placed.form !== 'full') log('[chloe.ctx] degraded injection "' + c.id + '" to ' + placed.form + ' (' + placed.tokens + ' tok, lane ' + lane + ') — budget pressure');
+          admitted.push({ id: c.id, text: placed.text, priority: c.priority, tokens: placed.tokens, lane: lane, form: placed.form, touch: c.touch || null, __i: c.__i });
+          spent += placed.tokens; laneSpent[lane] = (laneSpent[lane] || 0) + placed.tokens;
         });
         admitted.sort(function (a, b) { return (a.priority - b.priority) || (a.__i - b.__i); });  // render ascending: highest LAST
-        var meta = admitted.map(function (c) { return { id: c.id, tokens: c.tokens, priority: c.priority }; });
+        var meta = admitted.map(function (c) { return { id: c.id, tokens: c.tokens, priority: c.priority, lane: c.lane, form: c.form }; });
         admitted.forEach(function (c) { delete c.__i; }); dropped.forEach(function (c) { delete c.__i; });
         return { admitted: admitted, dropped: dropped, meta: meta, tokens: spent };
       });
@@ -8020,7 +12525,7 @@
         });
       } });
 
-    registerProvider({ id: 'highlights', priority: BANDS.RECALL,
+    registerProvider({ id: 'highlights', priority: BANDS.RECALL, lane: 'recall',
       enabled: function (c) { return (c.highlightContextCount | 0) > 0; },
       gather: function (g) {
         return getHighlights().then(function (hl) {
@@ -8031,7 +12536,12 @@
           pick.forEach(function (h) { toks += estimateTokens(h.who) + estimateTokens(h.text) + estimateTokens(h.note) + 4; });
           var text = 'A few memorable moments from this channel (reference only if naturally relevant, do not force them in):\n'
             + pick.map(function (h) { return '- ' + (h.who ? h.who + ': ' : '') + '\u201c' + String(h.text).slice(0, 120) + '\u201d' + (h.note ? ' (' + String(h.note).slice(0, 60) + ')' : ''); }).join('\n');
-          return { text: text, tokens: toks };
+          // AV-R1 degraded forms: top-1 summary, count-only bullet.
+          var top1 = pick[0];
+          var summary = 'One memorable moment from this channel (reference only if naturally relevant):\n'
+            + '- ' + (top1.who ? top1.who + ': ' : '') + '\u201c' + String(top1.text).slice(0, 120) + '\u201d' + (top1.note ? ' (' + String(top1.note).slice(0, 60) + ')' : '');
+          var bullet = 'This channel has ' + pick.length + ' memorable moment' + (pick.length === 1 ? '' : 's') + ' saved — surface one only if genuinely relevant.';
+          return { text: text, tokens: toks, summary: summary, summaryTokens: estimateTokens(summary), bullet: bullet, bulletTokens: estimateTokens(bullet) };
         });
       } });
 
@@ -8046,7 +12556,7 @@
         });
       } });
 
-    registerProvider({ id: 'goals', priority: BANDS.RECALL,
+    registerProvider({ id: 'goals', priority: BANDS.RECALL, lane: 'recall',
       enabled: function (c) { return !!c.goalObjects; },
       gather: function (g) {
         var a = g.addressed;
@@ -8056,7 +12566,9 @@
           var pick = open.sort(function (x, y) { return (y.lastTouchedAt || 0) - (x.lastTouchedAt || 0); })[0];
           var who = (g.p && g.p.authorName) || a.name || 'them';
           var text = 'You know ' + who + ' is working on: ' + pick.text + '. Ask how it\u2019s going if it fits naturally \u2014 never force it.';
-          return { text: text, tokens: estimateTokens(text), touch: pick.id };
+          // AV-R1 summary: privacy-preserving (drops the goal text, keeps the nudge).
+          var summary = who + ' is working on something personal — ask how it\u2019s going only if it fits naturally, never force it.';
+          return { text: text, tokens: estimateTokens(text), touch: pick.id, summary: summary, summaryTokens: estimateTokens(summary) };
         });
       } });
 
@@ -8065,24 +12577,10 @@
       gather: function (g) {
         return getSkills().then(function (skills) {
           if (!skills.length) return null;
-          function toks(s) {
-            return String(s || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(' ').filter(function (w) { return w.length >= 3; });
-          }
-          var qset = {};
-          toks(g.p && g.p.content).forEach(function (w) { qset[w] = true; });
-          (g.lines || []).slice(-3).forEach(function (l) { toks(l.text).forEach(function (w) { qset[w] = true; }); });
-          var best = null, bestScore = 0;
-          skills.forEach(function (sk) {
-            var score = 0;
-            (sk.triggers || []).forEach(function (t) {
-              var tw = toks(t);
-              if (!tw.length) return;
-              var hit = 0;
-              tw.forEach(function (w) { if (qset[w]) hit++; });
-              if (hit === tw.length) score += tw.length;
-            });
-            if (score > bestScore) { bestScore = score; best = sk; }
-          });
+          // R13: fuzzy rank over the addressed message + last-3 transcript lines
+          // (same sources as the old exact matcher); best trigger match injects.
+          var qText = String((g.p && g.p.content) || '') + ' ' + (g.lines || []).slice(-3).map(function (l) { return l.text; }).join(' ');
+          var best = rankSkillTriggers(skills, qText);
           if (!best) return null;
           var body = skillBody(best.text);
           var scopeTag = skillScope(best.text) ? ' [' + skillScope(best.text) + ']' : '';
@@ -8091,7 +12589,7 @@
         });
       } });
     
-    registerProvider({ id: 'episodes', priority: BANDS.RECALL,
+    registerProvider({ id: 'episodes', priority: BANDS.RECALL, lane: 'recall',
       enabled: function (c) { return !!c.episodicMemory; },
       gather: function (g) {
         return Promise.resolve(store.get(EPI_KEY)).then(function (ring) {
@@ -8158,7 +12656,12 @@
               var text;
               if (hop) text = 'You remember from this channel: ' + pick.join('; ') + '; and connected to that, ' + hop + '. Bring it up only if it genuinely fits.';
               else text = 'You remember from this channel: ' + pick.join('; ') + '. Bring it up only if it genuinely fits.';
-              return textTokens(text);
+              // AV-R1 degraded forms: first memory only, then a count line.
+              var summary = pick.length > 1 ? ('You remember from this channel: ' + pick[0] + '. Bring it up only if it genuinely fits.') : null;
+              var bullet = 'You hold ' + pick.length + ' relevant memor' + (pick.length === 1 ? 'y' : 'ies') + ' from this channel — surface one only if it genuinely fits.';
+              return { text: text, tokens: estimateTokens(text),
+                summary: summary, summaryTokens: summary ? estimateTokens(summary) : null,
+                bullet: bullet, bulletTokens: estimateTokens(bullet) };
             });
           });
         });
@@ -8379,10 +12882,24 @@
         };
         // Persona note + anti-repeat stay template-structural (DESIGN §4a): their reserve is inline.
         // Everything else is a slot-line provider gathered below.
-        return Promise.resolve(store.get(PERSONA_KEY)).then(function (pn) {
+        // DM-4: the speaker's own style note rides the request (re-cleaned at render;
+        // flavor only, like the channel note — framed downstream as a tone preference).
+        return Promise.resolve(null).then(function () {
+          var up = null;
+          try { up = userStore().get(partKey(p.authorId)); } catch (eSt) { up = null; }
+          return Promise.resolve(up);
+        }).then(function (up) {
+          var sn = (up && up.styleNote) ? cleanStyleNote(up.styleNote) : '';
+          if (sn) { base.userStyleNote = sn; try { reserve += estimateTokens(sn); } catch (eR) {} }
+          return Promise.resolve(store.get(PERSONA_KEY));
+        }).then(function (pn) {
           if (pn && pn.text) { base.personaNote = pn.text; reserve += estimateTokens(pn.text); }
           if (personaName) base.personaName = personaName;
           if (recentReplies.length) base.recentReplies = recentReplies.slice();
+          // AV-R2: family-dominance note rides the request like the anti-repeat list.
+          var varietyNote = null;
+          try { varietyNote = familyRepeatNote(recentReplies.map(function (t) { return replyFamily(t); })); } catch (eV) { varietyNote = null; }
+          if (varietyNote) { base.replyVarietyNote = varietyNote; try { reserve += estimateTokens(varietyNote) + 2; } catch (eR) {} }
           // Assembler gather: providers convert one at a time (DESIGN §4a scope: the six slot lines).
           // gctx.legacyOut is the documented Phase-2 dual-emission shim — converted providers also
           // write their legacy base fields there so the page works unmodified until Phase 3.
@@ -8546,6 +13063,18 @@
         });
       });
     }
+    function pollSetQuorum(n) {
+      return Promise.resolve(store.get(POLL_KEY)).then(function (rec) {
+        if (!rec || !rec.messageId) return { ok: false, reason: 'no poll is open' };
+        var q = (typeof n === 'number') ? n : Number(n);
+        if (!isFinite(q) || Math.floor(q) !== q || q < 1 || q > 100000) return { ok: false, reason: 'quorum must be a whole number of at least 1 (up to 100000)' };
+        rec.quorum = q;
+        return store.set(POLL_KEY, rec).then(function () {
+          log('[chloe.poll] quorum set: ' + q);
+          return { ok: true, quorum: q };
+        });
+      });
+    }
     function pollClose(reason) {
       return Promise.resolve(store.get(POLL_KEY)).then(function (rec) {
         if (!rec || !rec.messageId) return { ack: 'no poll is open' };
@@ -8561,6 +13090,7 @@
             var total = counts.reduce(function (s, c) { return s + c.votes; }, 0);
             var linesOut = counts.map(function (c) { return c.votes + ' \u2014 ' + c.option; }).join('\n');
             var head = total === 0 ? 'no votes were cast' : (counts[0].votes === (counts[1] ? counts[1].votes : -1) ? 'it\u2019s a tie' : '\u201c' + counts[0].option + '\u201d wins');
+            if (rec.quorum > 0 && total < rec.quorum) head += '\nquorum not met (' + total + ' vote' + (total === 1 ? '' : 's') + ' cast, need ' + rec.quorum + ')';
             log('[chloe.poll] closed' + (reason ? ' (' + reason + ')' : '') + ': ' + total + ' vote(s)');
             return { ack: null, embed: embedFor('\ud83d\udcca results \u2014 ' + rec.question, head + '\n\n' + linesOut) };
           }, function () { return { ack: 'poll closed, but I could not fetch the ballot to tally it' }; });
@@ -9180,6 +13710,36 @@
       }
       return null;
     }
+    // AV-R5: reply-side consistency screen. Screens the reply it just composed
+    // against the ADDRESSED person's held facts with the same polarity-flip
+    // detector addFacts uses (reused, not forked). Returns {a: held fact,
+    // b: reply claim} on a clear flip, else null. Never blocks the send — a
+    // hit only refreshes the recorded conflict (the existing contradiction
+    // provider + idle tidy already handle gentle surfacing and expiry).
+    function replyConflicts(replyText, facts) {
+      var text = String(replyText == null ? '' : replyText).trim().slice(0, cfg.factTextMax || 200);
+      if (!text || !facts || !facts.length) return null;
+      var hit = detectContradiction(text, facts);
+      return hit ? { a: hit, b: text } : null;
+    }
+    function noteReplyConflict(authorId, replyText) {
+      try {
+        if (!cfg.contradictionAware) return Promise.resolve(null);
+        return getFacts(authorId).then(function (facts) {
+          var hit = null;
+          try { hit = replyConflicts(replyText, facts); } catch (eHit) { return null; }
+          if (!hit) return null;   // clean reply: partition untouched, no modlog
+          return Promise.resolve(userStore().get(partKey(authorId))).then(function (p) {
+            if (!p) return null;
+            p.conflict = { a: hit.a, b: hit.b, at: clock.now() };
+            return Promise.resolve(userStore().set(partKey(authorId), p)).then(function () {
+              log('[chloe.fact] reply noted a conflict for ' + (p.name || p.id) + ': "' + String(hit.a).slice(0, 40) + '" vs "' + String(hit.b).slice(0, 40) + '"');
+              return appendModLog({ at: clock.now(), action: 'conflict', reason: 'reply to ' + (p.name || p.id) + ' conflicted with a held fact: "' + String(hit.a).slice(0, 80) + '" vs "' + String(hit.b).slice(0, 80) + '"' }).then(function () { return hit; }, function () { return hit; });
+            }, function () { return null; });
+          }, function () { return null; });
+        }, function () { return null; });
+      } catch (e) { return Promise.resolve(null); }
+    }
     function getFacts(id) {
       return Promise.resolve(userStore().get(partKey(id))).then(function (p) { return (p && Array.isArray(p.facts)) ? p.facts : []; });
     }
@@ -9536,11 +14096,12 @@
     // Keys the engine reads at call-time (not captured at startup) — safe to patch in-place on a
     // running engine without a full rebuild. Structural keys (channelId, addressMode, botUserId,
     // character/persona, channels list) still require applyConfigChange + rebuild.
-    var LIVE_PATCHABLE = ['deviceClock', 'semanticInjections', 'deviceClockStaleMs', 'cleanOutput',
+    var LIVE_PATCHABLE = ['deviceClock', 'semanticInjections', 'deviceClockStaleMs', 'cleanOutput', 'modlogCats', 'cmdMatrix', 'cmdCooldownMode', 'longTextImage',
       'translate', 'selfKnowledge', 'attentionManager', 'exactTokens', 'workingMemory',
-      'idleDeliberation', 'ownAffect', 'moodAware', 'channelSummary', 'factMemory', 'volunteer',
+      'idleDeliberation', 'ownAffect', 'moodAware', 'channelSummary', 'factMemory', 'volunteer', 'volunteerProbability', 'volunteerWhitelistOnly', 'volunteerWhitelist',
       'contradictionAware',
       'conversationMemory',
+      'laneBudgets',
       'feedbackLearning',
       'semanticRecall',
       'userModeling',
@@ -9550,9 +14111,9 @@
       'checkinFavorites', 'checkinBlacklist',
       'adaptivePace', 'idleConsolidation', 'reflection',
       'episodicMemory', 'episodeGraph', 'goalObjects', 'relationshipTrust', 'reactionSummon',
-      'proceduralModes', 'ackReactions', 'singleParagraph', 'toolsEnabled', 'converseEngine', 'trustHardening', 'bondLadder', 'replyReference', 'backfill', 'hamRadio',
+      'proceduralModes', 'ackReactions', 'singleParagraph', 'toolsEnabled', 'converseEngine', 'trustHardening', 'bondLadder', 'replyReference', 'checkinPing', 'backfill', 'hamRadio',
       'chanSpeak', 'chanRead', 'chanRemember',
-      'image', 'imageQueueMax', 'imageMemory', 'imageEnhanceOffer', 'autoMod', 'autoModRules', 'dmReplies', 'modList',
+      'image', 'imageQueueMax', 'imageMemory', 'imageEnhanceOffer', 'autoMod', 'autoModRules', 'linkAllow', 'inviteBlock', 'karma', 'starboard', 'counting', 'guildId', 'dmReplies', 'modList',
       'commandPrefixes', 'commandPrefix', 'beats', 'procRules', 'serverMemberCount', 'newsFeeds', 'newsPrompt', 'newsPodcastPrompt', 'newsPostTemplate', 'newsInContext', 'newsReview', 'thoughtsFeedTarget',
       'actPolicy', 'actGrants',
       'timezoneOffsetMins', 'timeAware', 'engageMode', 'channelLang', 'botAliases', 'botRoleIds', 'botLoopGrace',
@@ -9629,14 +14190,17 @@
       setIntent: setIntent, getIntent: getIntent, clearIntent: clearIntent,
       estimateTokens: estimateTokens, packByTokens: packByTokens, cleanReply: cleanReply, attentionScore: attentionScore, chooseAttention: chooseAttention, selfKnowledgeText: selfKnowledgeText,
       parseImageJson: parseImageJson,
-      safeParseJson: safeParseJson, volunteerPrefilter: volunteerPrefilter,
+      safeParseJson: safeParseJson, volunteerPrefilter: volunteerPrefilter, volunteerState: volunteerState, setVolunteerProbability: setVolunteerProbability, setVolunteerWhitelistOnly: setVolunteerWhitelistOnly, addVolunteerWhitelist: addVolunteerWhitelist, dropVolunteerWhitelist: dropVolunteerWhitelist, volunteerGateDecision: volunteerGateDecision,
       scheduleReminder: scheduleReminder, listReminders: listReminders, clearReminders: clearReminders, processReminders: processReminders,
+      paintDepth: function () { return paint.queue.length; },   // R3 headroom: live image-queue depth for the status line (room = imageQueueMax - depth)
       setAfk: setAfk, getAfk: getAfk, clearAfk: clearAfk, getAfkMap: getAfkMap,
+      quarantineStore: quarantineStore, cleanAfkMap: cleanAfkMap, cleanHighlights: cleanHighlights, cleanQuotes: cleanQuotes, cleanKarmaBank: cleanKarmaBank, cleanStarboard: cleanStarboard, cleanReports: cleanReports,
+      abuseNote: abuseNote,
       addHighlight: addHighlight, listHighlights: listHighlights, clearHighlights: clearHighlights,
       reactionSignificance: reactionSignificance, reactionThreshold: reactionThreshold, processMessageReactions: processMessageReactions, topReactions: topReactions, reactionSweep: reactionSweep,
       processLull: processLull, processCheckin: processCheckin, processFacts: processFacts,
       getFacts: getFacts, addFacts: addFacts, forgetFact: forgetFact, factSummary: factSummary,
-      detectContradiction: detectContradiction,
+      detectContradiction: detectContradiction, replyConflicts: replyConflicts, noteReplyConflict: noteReplyConflict, egressHost: egressHost, noteEgress: noteEgress, neutralizePings: neutralizePings,
       styleOf: styleOf, recordFeedback: recordFeedback,
       creditContinuation: creditContinuation,
       recordReplyStyle: function (style, who) { lastReplyStyle = style; fbPending.push({ style: style, who: who, at: clock.now(), done: false }); },
@@ -9672,20 +14236,36 @@
       affectLoad: affectLoad, affectNudge: affectNudge, affectTick: affectTick, affectOnUserMessage: affectOnUserMessage, affectOnContent: affectOnContent,
       procCheckReactions: procCheckReactions, getProcMode: getProcMode, clearProcMode: clearProcMode, activateProcMode: activateProcMode,
       rescueStuck: rescueStuck, stuckInfo: stuckInfo, clearAllAcks: clearAllAcks,
-      resumePendingReply: resumePendingReply, summonCheckReactions: summonCheckReactions, pollCreate: pollCreate, pollClose: pollClose, checkPollExpiry: checkPollExpiry,
+      resumePendingReply: resumePendingReply, summonCheckReactions: summonCheckReactions, pollCreate: pollCreate, pollClose: pollClose, pollSetQuorum: pollSetQuorum, getQuotes: getQuotes, quoteAdd: quoteAdd, quoteGet: quoteGet, quoteFind: quoteFind, quoteRandom: quoteRandom, quoteDel: quoteDel, bumpQuoteUses: bumpQuoteUses, rankQuotes: rankQuotes, karmaState: karmaState, setKarmaOn: setKarmaOn, addKarmaEmote: addKarmaEmote, dropKarmaEmote: dropKarmaEmote, blockKarma: blockKarma, unblockKarma: unblockKarma, karmaScore: karmaScore, karmaBoard: karmaBoard, karmaGuildBoard: karmaGuildBoard, karmaCheckReactions: karmaCheckReactions, getKarmaBank: getKarmaBank, starboardState: starboardState, setStarboard: setStarboard, getStarboard: getStarboard, starboardCheckReactions: starboardCheckReactions, getReports: getReports, reportAdd: reportAdd, reportList: reportList, reportStageRevoke: reportStageRevoke, reportConfirmRevoke: reportConfirmRevoke, parseReportDur: parseReportDur, checkPollExpiry: checkPollExpiry,
       BANDS: BANDS, registerProvider: registerProvider, gatherInjections: gatherInjections,
       archiveUser: archiveUser, restoreFromArchive: restoreFromArchive, getArchiveIndex: getArchiveIndex, quietSweep: quietSweep,
       describeJobs: describeJobs,
       getPersonaNote: getPersonaNote,
       clearPersonaNote: clearPersonaNote,
-      getSkills: getSkills, addSkill: addSkill, dropSkill: dropSkill, noteSkillFired: noteSkillFired,
-      skillScope: skillScope, skillBody: skillBody, todoIsBlocked: todoIsBlocked, parseTodoMarker: parseTodoMarker, findTokens: findTokens, findScore: findScore, splitPipe: splitPipe,
+      getSkills: getSkills, addSkill: addSkill, dropSkill: dropSkill, noteSkillFired: noteSkillFired, parseSkillFrontmatter: parseSkillFrontmatter, normalizeRecordFields: normalizeRecordFields, replyFamily: replyFamily, familyRepeatNote: familyRepeatNote,
+      addAutoModRule: addAutoModRule, dropAutoModRule: dropAutoModRule, cleanAutoModRule: cleanAutoModRule,
+      sensitiveNormalize: sensitiveNormalize, parseSensitiveWords: parseSensitiveWords, sensitiveHit: sensitiveHit,
+      outboundSensitiveWords: outboundSensitiveWords, outboundSensitiveHit: outboundSensitiveHit,
+      addLinkAllow: addLinkAllow, dropLinkAllow: dropLinkAllow,
+      parseDomainPattern: parseDomainPattern, domainEntryMatchesToken: domainEntryMatchesToken, linkAllowExempts: linkAllowExempts,
+      domainCacheInfo: domainCacheInfo, matchAutoMod: matchAutoMod, contentWithQuoted: contentWithQuoted, checkinBody: checkinBody,
+      parseAutoModParams: parseAutoModParams, autoModParams: autoModParams,
+      inviteBlockState: inviteBlockState, inviteBlockOn: inviteBlockOn, inviteBlockHit: inviteBlockHit, inviteBypassed: inviteBypassed,
+      setInviteBlock: setInviteBlock, addInviteBypass: addInviteBypass, dropInviteBypass: dropInviteBypass,
+      skillScope: skillScope, skillBody: skillBody, todoIsBlocked: todoIsBlocked, parseTodoMarker: parseTodoMarker, findTokens: findTokens, findScore: findScore, rankSkillTriggers: rankSkillTriggers, splitPipe: splitPipe,
       listSkillCatalog: listSkillCatalog, runSkill: runSkill, builtinSkillMeta: builtinSkillMeta,
       purge: purge,
-      getModLog: getModLog,
-      verifyModLog: verifyModLog,
+      getModLog: getModLog,      verifyModLog: verifyModLog,
+      modlogCatsState: modlogCatsState, setModlogCats: setModlogCats, modlogCatFor: modlogCatFor,
+      cmdMatrixState: cmdMatrixState, cmdEntryFor: cmdEntryFor, cmdGateFor: cmdGateFor, cmdGateAck: cmdGateAck,
+      cmdCooldownState: cmdCooldownState, setCmdCooldownMode: setCmdCooldownMode, sweepStalledCommands: sweepStalledCommands,
+      longTextState: longTextState, longTextPlan: longTextPlan, longTextCaption: longTextCaption,
+      cmdSetOff: cmdSetOff, cmdBanId: cmdBanId, cmdUnbanId: cmdUnbanId, cmdSetRestrict: cmdSetRestrict,
+      countingState: countingState, countingOn: countingOn, parseCounting: parseCounting, formatCounting: formatCounting, cleanCounting: cleanCounting, getCounting: getCounting, setCounting: setCounting, setCountingOn: setCountingOn, setCountingBase: setCountingBase, resetCounting: resetCounting, countingApply: countingApply,
+      parseDuration: parseDuration, userError: userError, errorHint: errorHint, ERRORS: ERRORS, parseCronField: parseCronField, parseCronExpr: parseCronExpr, cronWallParts: cronWallParts, cronMatch: cronMatch, cronFireBucket: cronFireBucket, cronNextAfter: cronNextAfter, cronBeatDue: cronBeatDue, ticketOpen: ticketOpen, ticketClose: ticketClose, ticketSetPriority: ticketSetPriority, ticketTranscript: ticketTranscript, ticketList: ticketList, getTickets: getTickets, setTickets: setTickets, cleanTickets: cleanTickets, parseGiveawayDur: parseGiveawayDur, cleanGiveaway: cleanGiveaway, getGiveaway: getGiveaway, setGiveaway: setGiveaway, createGiveaway: createGiveaway, enterGiveaway: enterGiveaway, drawWinners: drawWinners, closeGiveaway: closeGiveaway, rerollGiveaway: rerollGiveaway, cancelGiveaway: cancelGiveaway, sweepGiveaway: sweepGiveaway, processGiveawayExpiry: processGiveawayExpiry, quipStart: quipStart, quipAnswer: quipAnswer, quipAi: quipAi, quipVote: quipVote, quipClose: quipClose, sweepQuip: sweepQuip, processQuipExpiry: processQuipExpiry, getQuip: getQuip, setQuip: setQuip, cleanQuip: cleanQuip, blatherStart: blatherStart, blatherDescribe: blatherDescribe, blatherAi: blatherAi, blatherGuess: blatherGuess, blatherCancel: blatherCancel, blatherClose: blatherClose, sweepBlather: sweepBlather, processBlatherExpiry: processBlatherExpiry, getBlather: getBlather, setBlather: setBlather, cleanBlather: cleanBlather, blatherBoardText: blatherBoardText, airlockStart: airlockStart, airlockClue: airlockClue, airlockOpenVoting: airlockOpenVoting, aiVoteAirlock: aiVoteAirlock, airlockVote: airlockVote, mockSabGuess: mockSabGuess, airlockSteal: airlockSteal, airlockCancel: airlockCancel, airlockClose: airlockClose, airlockJoin: airlockJoin, airlockAi: airlockAi, airlockScores: airlockScores, sweepAirlock: sweepAirlock, processAirlockExpiry: processAirlockExpiry, getAirlock: getAirlock, setAirlock: setAirlock, cleanAirlock: cleanAirlock, airlockBoardText: airlockBoardText, airlockNorm: airlockNorm,
+      auditNoteBatch: auditNoteBatch,
       approveAct: approveAct, dismissAct: dismissAct, getPendingAct: getPendingAct, getActLog: getActLog,
-      actWhy: actWhy, actWhatIf: actWhatIf,
+      actGate: actGate, actWhy: actWhy, actWhatIf: actWhatIf,
       pushUndoEntry: pushUndoEntry, peekUndo: peekUndo, undoLastApplied: undoLastApplied, restoreModState: restoreModState,
       clearanceOf: clearanceOf, elevateUser: elevateUser, demoteUser: demoteUser, transcriptFor: transcriptFor,
       appendModLog: appendModLog,

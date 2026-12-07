@@ -264,6 +264,47 @@ function __chloeWire(Shell) {
     }
     return new Blob([bytes], { type: mime });
   }
+  // P16: render long reply text to a PNG data URL (dark card, wrapped text).
+  // Page context only (needs document canvas); headless/odd environments get
+  // null and the engine falls back to plain text. Never throws.
+  function renderLongText(text) {
+    return Promise.resolve().then(function () {
+      var s = String(text == null ? '' : text);
+      if (!s) return null;
+      if (typeof document === 'undefined' || !document.createElement) return null;
+      var W = 768, PAD = 24, FS = 15, LH = Math.round(FS * 1.5), MAXH = 4096;
+      var cv = document.createElement('canvas');
+      var ctx = cv.getContext('2d');
+      if (!ctx) return null;
+      ctx.font = FS + 'px ui-monospace, Menlo, Consolas, monospace';
+      var maxW = W - PAD * 2, lines = [], line = '';
+      function push() { if (line) { lines.push(line); line = ''; } }
+      String(s).split(/\s+/).forEach(function (w) {
+        if (!w) return;
+        while (w && ctx.measureText((line ? line + ' ' : '') + w).width > maxW) {
+          if (!line) {
+            var cut = 1;
+            while (cut < w.length && ctx.measureText(w.slice(0, cut + 1)).width <= maxW) cut++;
+            lines.push(w.slice(0, cut)); w = w.slice(cut);
+          } else push();
+        }
+        line = line ? line + ' ' + w : w;
+      });
+      push();
+      var maxLines = Math.max(1, Math.floor((MAXH - PAD * 2) / LH));
+      var clipped = lines.length > maxLines;
+      if (clipped) lines = lines.slice(0, maxLines);
+      if (clipped) lines.push('\u2026 (clipped \u2014 ask in chat for the rest)');
+      cv.width = W; cv.height = PAD * 2 + lines.length * LH;
+      var c2 = cv.getContext('2d');
+      if (!c2) return null;
+      c2.fillStyle = '#1e1f22'; c2.fillRect(0, 0, W, cv.height);
+      c2.font = FS + 'px ui-monospace, Menlo, Consolas, monospace';
+      c2.fillStyle = '#dbdee1'; c2.textBaseline = 'top';
+      lines.forEach(function (l, i) { c2.fillText(l, PAD, PAD + i * LH); });
+      return cv.toDataURL('image/png');
+    }).catch(function () { return null; });
+  }
   function rawRequest(method, path, opts) {
     opts = opts || {};
     var token = cfgGet('token', '');
@@ -1065,6 +1106,10 @@ function __chloeWire(Shell) {
     },
     getReactions: function (channelId, messageId, emoji) { return requestJSON('GET', '/channels/' + channelId + '/messages/' + messageId + '/reactions/' + encodeURIComponent(emoji) + '?limit=10', {}); },
     getMember: function (guildId, userId) { return requestJSON('GET', '/guilds/' + guildId + '/members/' + userId, {}); },
+    // P9: guild audit-log read-back (needs VIEW_AUDIT_LOG; 403 otherwise — the sweep treats that as deny-and-remember).
+    getAuditLog: function (guildId, actionType, limit) {
+      return requestJSON('GET', '/guilds/' + guildId + '/audit-logs?action_type=' + Number(actionType) + '&limit=' + Math.max(1, Math.min(20, Number(limit) || 10)), {});
+    },
     getMessagesBefore: function (channelId, beforeId, limit) {
       return requestJSON('GET', '/channels/' + channelId + '/messages?limit=' + (limit || 100) + (beforeId ? '&before=' + beforeId : ''));
     },
@@ -1289,6 +1334,10 @@ function __chloeWire(Shell) {
       if (dials) args = Object.assign({}, args || {}, { personality: dials });
       var character = cfgGet('character', null);
       if (character) args = Object.assign({}, args || {}, { character: character });
+      // F4: per-kind social-prompt template rides the brain args (null = built-in default).
+      // Covers every path (greet/lull/checkin + both recap call sites) with no engine change.
+      var promptKinds = { greet: 'greetPrompt', lull: 'lullPrompt', checkin: 'checkinPrompt', recap: 'recapPrompt' };
+      if (promptKinds[kind]) args = Object.assign({}, args || {}, { promptTemplate: cfgGet(promptKinds[kind], null) });
     }
     function local() {
       // Down the line: callPage (and its timeout) starts only when the previous local on this
@@ -1363,6 +1412,29 @@ function __chloeWire(Shell) {
   function noteSend(kind, priority) { sendBudget[kind] = Date.now(); sendBudgetPri[kind] = priority || 0; }
   function releaseSend(kind) { sendBudget[kind] = 0; sendBudgetPri[kind] = 0; }   // give the slot back (generation was empty/failed)
 
+    function getKarmaGuildData() {
+    var channels = {}, total = {};
+    var list = [];
+    try { list = channelList(); } catch (e) { list = []; }
+    list.forEach(function (ch) {
+      var raw = null;
+      try { raw = GM_getValue(NS + prefixFor(ch) + 'karma:' + ch, null); } catch (eG) { raw = null; }
+      if (raw == null) return;
+      var bank = null;
+      try { bank = (typeof raw === 'string') ? JSON.parse(raw) : raw; } catch (eJ) { bank = null; }
+      var scores = (bank && bank.scores && typeof bank.scores === 'object') ? bank.scores : null;
+      if (!scores) return;
+      var mine = {};
+      Object.keys(scores).forEach(function (u) {
+        var v = Number(scores[u]) || 0;
+        mine[u] = v;
+        total[u] = (total[u] || 0) + v;
+      });
+      channels[ch] = mine;
+    });
+    return { channels: channels, total: total, channelCount: list.length };
+  }
+
   function buildEngine(chId) {
     var channelId = String(chId || primaryChannel() || '').trim();
     if (!channelId) return null;
@@ -1371,6 +1443,7 @@ function __chloeWire(Shell) {
       localStore: makeStore(prefixFor(channelId)),
       config: {
         channelId: channelId,
+        guildId: guildIdCache[channelId] || GM_getValue(NS + 'guildId:' + channelId, null),
         bridgeVersion: VERSION,
         isDM: isDMChannel(channelId),
         botUserId: cfgGet('botUserId', ''),
@@ -1379,6 +1452,9 @@ function __chloeWire(Shell) {
         botRoleIds: cfgGet('botRoleIds', []),   // v0.90.17: role ids whose <@&id> ping summons it (Behavior -> summon roles)
         addressMode: isDMChannel(channelId) ? 'always' : cfgGet('addressMode', 'both'),
         volunteer: !!cfgGet('volunteer', false),
+        volunteerProbability: cfgGet('volunteerProbability', 1),
+        volunteerWhitelistOnly: !!cfgGet('volunteerWhitelistOnly', false),
+        volunteerWhitelist: cfgGet('volunteerWhitelist', []),
         judgeReactions: cfgGet('judgeReactions', null),   // null = engine default dozen; [] = react-votes disabled
         greet: !!cfgGet('greet', true),
         backfill: !!cfgGet('backfill', false),
@@ -1393,6 +1469,10 @@ function __chloeWire(Shell) {
         editPrompt: function (ctx) { return brainCall('editimage', ctx); },
         autoMod: !!cfgGet('autoMod', false),
         autoModRules: cfgGet('autoModRules', []),
+        modlogCats: cfgGet('modlogCats', null),   // P11: per-category modlog toggles (null = all on; engines read at call-time, also live-patchable)
+        cmdMatrix: cfgGet('cmdMatrix', null),   // P12: command enable/disable matrix (null = all open; engines read at call-time, also live-patchable)
+        cmdCooldownMode: cfgGet('cmdCooldownMode', null),   // R10: per-verb stall-vs-discard (null = all discard; engines read at call-time, also live-patchable)
+        counting: cfgGet('counting', null),   // P5: counting game (null = off/base-10; engines read at call-time, also live-patchable)
         strikeLadder: cfgGet('strikeLadder', [
           { action: 'ignore' },
           { action: 'timeout', durationMs: 600000 },
@@ -1415,9 +1495,15 @@ function __chloeWire(Shell) {
         actGrants: (function () { var g = cfgGet('actGrants', []); return (typeof ChloeModAudit !== 'undefined' && ChloeModAudit.validateGrants && Array.isArray(g)) ? ChloeModAudit.validateGrants(g) : []; })(),   // A4: persisted always-grants load at build
         beatFn: function (b) { return brainCall('beat', b); },
         lullFn: function (ctx) { return brainCall('lull', ctx); },
+        quipFn: function (q) { return brainCall('quipAnswer', q); },   // G2: Chloe's Quiplash seat ({prompt} -> {ok, value})
+        blatherFn: function (q) { return brainCall('blatherDescribe', q); },   // G3: Chloe's Blather clue ({theme, secret} -> {ok, value})
+        airlockFn: function (q) { return brainCall('airlockAct', q); },   // G4: Chloe's Airlock seat ({kind, ...} -> {ok, value})
         lullFiller: cfgGet('lullFiller', false),
         checkinFn: function (ctx) { return brainCall('checkin', ctx); },
         checkins: cfgGet('checkins', false),
+        replyReference: cfgGet('replyReference', true) !== false,   // P19: thread replies onto the answered message (dead knob before: never threaded to engines)
+        checkinPing: cfgGet('checkinPing', true) !== false,   // P19: check-ins @mention the absentee
+        egressObserve: cfgGet('egressObserve', true) !== false,   // B6: outbound fetch observe (default ON; false silences noteEgress)
         factFn: function (ctx) { return brainCall('facts', ctx); },
         summaryFn: function (ctx) { return brainCall('channelSummary', ctx); },
         channelSummary: cfgGet('channelSummary', true),
@@ -1495,6 +1581,7 @@ function __chloeWire(Shell) {
         serverMemberCount: cfgGet('serverMemberCount', 0),
         reactionAutoHighlight: cfgGet('reactionAutoHighlight', true),
         recentFetch: function (n) { return transport.getRecentMessages(channelId, n); },
+        getKarmaGuild: getKarmaGuildData,
         reactionUsers: function (messageId, emoji) { return transport.getReactions(channelId, messageId, emoji); },   // bounded (limit 10): its messages + positive set only
         fetchMessage: function (messageId) { return transport.getMessage(channelId, messageId); },
         reactionSummon: cfgGet('reactionSummon', false),
@@ -1509,6 +1596,8 @@ function __chloeWire(Shell) {
         ackImageEmoji: cfgGet('ackImageEmoji', '\ud83d\uddbc\ufe0f'),   // picture frame: painting
         paint: function (req) { return brainCall('paint', { prompt: req.prompt, resolution: req.resolution }, 120000); },
         sendImage: gateSpeak(channelId, 'sendImage', function (cid, dataUrl, caption) { return transport.sendImage(cid, dataUrl, caption); }),
+        renderLongText: renderLongText,   // P16: canvas text-card renderer (page context — never throws, null when headless)
+        longTextImage: cfgGet('longTextImage', null),   // P16: {on, threshold} (null = on/1500; engine normalizes + live-patches)
         openDM: function (uid) { return transport.openDM(uid).then(function (dmId) { if (dmId) recordDMSession(dmId, uid, ''); return dmId; }); },
         onChannelGone: function (chId) {
           if (isDMChannel(chId)) {
@@ -1585,6 +1674,68 @@ function __chloeWire(Shell) {
             var __ml = cleanModListIds(summary.modList);
             cfgSet('modList', __ml); patchEngines({ modList: __ml });
           }
+          if (summary && summary.linkAllowTouched && Array.isArray(summary.linkAllow)) {   // R2: a !chloe automod allow/unallow changed it
+            var __la = summary.linkAllow.filter(function (x) { return typeof x === 'string' && x; }).slice(0, 200);
+            cfgSet('linkAllow', __la); patchEngines({ linkAllow: __la });
+          }
+          if (summary && summary.inviteBlockTouched && summary.inviteBlock && typeof summary.inviteBlock === 'object') {   // R6: a !chloe inviteblock command changed it
+            var __ib = { on: !!summary.inviteBlock.on, bypass: (Array.isArray(summary.inviteBlock.bypass) ? summary.inviteBlock.bypass : []).filter(function (x) { return /^\d{8,32}$/.test(String(x)); }).slice(0, 200) };
+            cfgSet('inviteBlock', __ib); patchEngines({ inviteBlock: __ib });
+          if (summary && summary.karmaTouched && summary.karma && typeof summary.karma === 'object') {   // P2: a !chloe karma command changed it
+            var __kk = summary.karma;
+            function __kemo(v) { return (Array.isArray(v) ? v : []).filter(function (x) { return typeof x === 'string' && x && x.length <= 16; }).slice(0, 50); }
+            function __kid(v) { var sid = String(v == null ? '' : v); if (sid.length < 8 || sid.length > 32) return false; for (var qi = 0; qi < sid.length; qi++) if (sid[qi] < '0' || sid[qi] > '9') return false; return true; }
+            __kk = { on: !!__kk.on, add: __kemo(__kk.add), del: __kemo(__kk.del),
+              block: (Array.isArray(__kk.block) ? __kk.block : []).filter(__kid).map(function (x) { return String(x); }).slice(0, 200) };
+            cfgSet('karma', __kk); patchEngines({ karma: __kk });
+          if (summary && summary.starboardTouched && summary.starboard && typeof summary.starboard === 'object') {   // P3: a !chloe starboard command changed it
+            var __sb = summary.starboard;
+            var __sbch = String(__sb.channel || '');
+            var __sbth = (typeof __sb.threshold === 'number') ? __sb.threshold : 5;
+            if (!(__sbth >= 1 && __sbth <= 100)) __sbth = 5;
+            var __sbem = String(__sb.emote || '').trim().slice(0, 16) || '⭐';
+            var __sbkg = (typeof __sb.karmaGain === 'number') ? __sb.karmaGain : 3;
+            if (!(__sbkg >= 0 && __sbkg <= 100)) __sbkg = 3;
+            if (__sbch && !/^\d{8,32}$/.test(__sbch)) __sbch = '';
+            __sb = { channel: __sbch, threshold: Math.floor(__sbth), emote: __sbem, karmaGain: Math.floor(__sbkg) };
+            cfgSet('starboard', __sb); patchEngines({ starboard: __sb });
+          }
+          }
+          }
+          if (summary && summary.dmSessionTouched && summary.dmSession && typeof summary.dmSession === 'object') {   // DM-2: a !chloe dm command opened a DM — record the session so it gets polled
+            var __ds = summary.dmSession;
+            if (/^\d+$/.test(String(__ds.channelId || '')) && /^\d+$/.test(String(__ds.user || ''))) {
+              recordDMSession(String(__ds.channelId), String(__ds.user), String(__ds.name || ''));
+              if (cfgGet('dmReplies', true)) applyConfigChange();   // start polling the new DM
+            }
+          }
+          if (summary && summary.dmForgetTouched) {   // DM-2: a !chloe dm stop closed the caller's own session
+            var __dfu = String((summary.dmForget && summary.dmForget.user) || '');
+            if (__dfu) { var __ss = dmSessions(), __changed = false; Object.keys(__ss).forEach(function (ch) { if (String((__ss[ch] || {}).user) === __dfu) { delete __ss[ch]; __changed = true; } }); if (__changed) { cfgSet('dmSessions', __ss); applyConfigChange(); } }
+          }
+          if (summary && summary.cmdMatrixTouched && summary.cmdMatrix && typeof summary.cmdMatrix === 'object') {   // P12: a !chloe cmds command changed it
+            var __cm = {};
+            Object.keys(summary.cmdMatrix).forEach(function (vk) {
+              var ve = summary.cmdMatrix[vk];
+              if (!ve || typeof ve !== 'object' || Array.isArray(ve)) return;
+              function __cmids(v) { return (Array.isArray(v) ? v : []).filter(function (x) { return /^\d{8,32}$/.test(String(x)); }).map(String).slice(0, 200); }
+              __cm[vk] = { off: ve.off === true, channels: __cmids(ve.channels), users: __cmids(ve.users), restrict: (/^\d{8,32}$/.test(String(ve.restrict || '')) ? String(ve.restrict) : null) };
+            });
+            cfgSet('cmdMatrix', __cm); patchEngines({ cmdMatrix: __cm });
+          if (summary && summary.cmdCooldownModeTouched && summary.cmdCooldownMode && typeof summary.cmdCooldownMode === 'object') {   // R10: a !chloe cmds command changed it
+            var __cdm = {};
+            Object.keys(summary.cmdCooldownMode).forEach(function (vk) {
+              if (summary.cmdCooldownMode[vk] === 'stall') __cdm[vk] = 'stall';
+            });
+            cfgSet('cmdCooldownMode', __cdm); patchEngines({ cmdCooldownMode: __cdm });
+          }
+          if (summary && summary.countingTouched && summary.counting && typeof summary.counting === 'object') {   // P5: a !chloe counting command changed it
+            var __co = summary.counting;
+            var __cob = Number(__co.base); if ([2, 8, 10, 16, 36].indexOf(__cob) < 0) __cob = 10;
+            __co = { on: !!__co.on, base: __cob };
+            cfgSet('counting', __co); patchEngines({ counting: __co });
+          }
+          }
           // A8: a !chloe undo reverted a quarantine release — restore the live
           // sets it overwrote (prior-or-null; null deletes back to absent).
           ['beats', 'autoModRules', 'procRules'].forEach(function (qk) {
@@ -1646,6 +1797,75 @@ function __chloeWire(Shell) {
         }).catch(function (e) { traceErr('maint', 'member-check sweep failed (' + ((e && e.message) || e) + ')'); });
       });
     }
+  // P9: audit-log attribution sweep (carbot automod audit read-back rotated).
+  // Polls the guild audit log for foreign mod actions (kick/ban/unban/single+
+  // bulk delete) and routes unseen entries to the right channel engine for
+  // `audit` modlog lines. Per-guild 5min throttle (multi-channel guilds sweep
+  // once); GM seen-set per guild (first run baselines without logging — no
+  // reflood after restarts); 403/401 denies remembered 24h (needs
+  // VIEW_AUDIT_LOG). Deletes route by options.channel_id; guild-level
+  // kick/ban/unban land in the sweeping channel. Fail-swallow throughout.
+  var auditSweepAt = {}, auditDenied = {};
+  var AUDIT_TYPES = [20, 22, 23, 72, 73];
+  function auditSeenGet(gid) {
+    try { var raw = GM_getValue(NS + 'auditSeen:' + gid, null); var o = raw ? JSON.parse(raw) : null; return (o && Array.isArray(o.ids)) ? o.ids : []; } catch (e) { return []; }
+  }
+  function auditSeenSet(gid, ids) {
+    try { GM_setValue(NS + 'auditSeen:' + gid, JSON.stringify({ ids: ids.slice(-200), at: Date.now() })); } catch (e) {}
+  }
+  function auditSweep(chId) {
+    return resolveGuildId(chId).then(function (gid) {
+      if (!gid) return;
+      var now = Date.now();
+      if (auditDenied[gid] && (now - auditDenied[gid]) < 86400000) return;
+      if (auditSweepAt[gid] && (now - auditSweepAt[gid]) < 300000) return;
+      auditSweepAt[gid] = now;
+      var chain = Promise.resolve(), found = [], users = {};
+      AUDIT_TYPES.forEach(function (t) {
+        chain = chain.then(function () {
+          return transport.getAuditLog(gid, t, 10).then(function (res) {
+            var entries = (res && (res.audit_log_entries || res.entries)) || [];
+            entries.forEach(function (e) { if (e && e.id) { e._action = t; found.push(e); } });
+            var ul = (res && res.users) || [];
+            if (Array.isArray(ul)) ul.forEach(function (u) { if (u && u.id && u.username) users[String(u.id)] = String(u.username); });
+          }, function () {});   // single-type failure never kills the sweep
+        });
+      });
+      return chain.then(function () { return routeAuditEntries(gid, chId, found, users); },
+        function (err) { if (err && (err.status === 403 || err.status === 401)) auditDenied[gid] = now; });
+    }).catch(function () {});
+  }
+  function routeAuditEntries(gid, chId, found, users) {
+    var seen = auditSeenGet(gid), seenIx = {};
+    seen.forEach(function (id) { seenIx[String(id)] = 1; });
+    var fresh = found.filter(function (e) { return e && e.id && !seenIx[String(e.id)]; });
+    var ded = {}, ids = [];
+    seen.concat(found.map(function (e) { return e && e.id; }).filter(Boolean)).forEach(function (id) { id = String(id); if (!ded[id]) { ded[id] = 1; ids.push(id); } });
+    auditSeenSet(gid, ids);
+    if (!seen.length) return Promise.resolve({ baselined: true, count: found.length });   // first run: record ids, log nothing
+    if (!fresh.length) return Promise.resolve({ logged: 0 });
+    var byCh = {};
+    fresh.forEach(function (e) {
+      var opts = e.options || {};
+      var dest = ((e._action === 72 || e._action === 73) && opts.channel_id) ? String(opts.channel_id) : String(chId);
+      var eng = engines[dest];
+      if (!eng || typeof eng.auditNoteBatch !== 'function') return;   // untracked channel or old engine: drop
+      (byCh[dest] = byCh[dest] || []).push({
+        action: e._action, targetId: e.target_id ? String(e.target_id) : null, actorId: e.user_id ? String(e.user_id) : null,
+        reason: e.reason || '', channelId: opts.channel_id ? String(opts.channel_id) : null,
+        count: (opts.count != null) ? Number(opts.count) : 1,
+        targetName: (e.target_id && users[String(e.target_id)]) || null, actorName: (e.user_id && users[String(e.user_id)]) || null
+      });
+    });
+    var c2 = Promise.resolve(), total = 0;
+    Object.keys(byCh).forEach(function (dc) {
+      c2 = c2.then(function () { return engines[dc].auditNoteBatch(byCh[dc]).then(function (r) { total += (r && r.logged) || 0; }, function () {}); });
+    });
+    return c2.then(function () { return { logged: total }; });
+  }
+    if (maintTick % 10 === 7) {
+      jobs = jobs.then(function () { return auditSweep(chId); });
+    }
     if (memOn && cfgGet('personaAnchor', false) && (maintTick % 10 === 3)) {
       jobs = jobs.then(function () {
         return eng.anchorSweep(
@@ -1696,6 +1916,34 @@ function __chloeWire(Shell) {
 
   // Auto-detect the server's member count once, so reaction significance scales correctly out of the
   // box. Channel -> guild_id -> guild approximate_member_count. Only if not already set by the operator.
+  function detectGuildIds() {
+    var chans = [];
+    try { chans = channelList(); } catch (e) { return Promise.resolve({}); }
+    var chain = Promise.resolve(), found = {};
+    chans.forEach(function (ch) {
+      chain = chain.then(function () {
+        if (guildIdCache[ch]) {
+          var e = engines[ch];
+          if (e && typeof e.updateConfig === 'function') { try { e.updateConfig({ guildId: guildIdCache[ch] }); } catch (eU) {} }
+          found[ch] = guildIdCache[ch];
+          return null;
+        }
+        return Promise.resolve(transport.getChannel(ch)).then(function (c) {
+          var gid = (c && (c.guild_id || c.guildId)) || null;
+          if (gid) {
+            guildIdCache[ch] = gid;
+            try { GM_setValue(NS + 'guildId:' + ch, gid); } catch (eS) {}
+            var e2 = engines[ch];
+            if (e2 && typeof e2.updateConfig === 'function') { try { e2.updateConfig({ guildId: gid }); } catch (eU2) {} }
+            found[ch] = gid;
+          }
+          return null;
+        }, function () { return null; });
+      });
+    });
+    return chain.then(function () { return found; });
+  }
+
   function maybeDetectMemberCount() {
     if (cfgGet('serverMemberCount', 0) > 0) return Promise.resolve(0);
     var ch = primaryChannel();
@@ -1716,7 +1964,7 @@ function __chloeWire(Shell) {
       if (!me || !me.id) return { ok: false, reason: 'no identity returned (check the token)' };
       cfgSet('botUserId', me.id); cfgSet('botName', me.username || '');
       applyConfigChange();  // rebuild (and restart if live) with the fresh identity
-      maybeDetectMemberCount();   // fire-and-forget: scale reaction significance to the server
+      maybeDetectMemberCount(); detectGuildIds();   // fire-and-forget: scale reaction significance to the server
       return { ok: true, value: { id: me.id, username: me.username, bot: me.bot } };
     }).catch(function (e) { return { ok: false, reason: 'HTTP ' + (e.status || '?'), body: errBrief(e.body) || null }; });   // surface the error code, not the PII-bearing raw body
   }
@@ -1728,7 +1976,7 @@ function __chloeWire(Shell) {
     return {
       version: VERSION, hasToken: hasToken(),
       channelId: cfgGet('channelId', ''), botUserId: cfgGet('botUserId', ''), botName: cfgGet('botName', ''),
-      botRoleIds: cfgGet('botRoleIds', []), addressMode: cfgGet('addressMode', 'both'), volunteer: !!cfgGet('volunteer', false), judgeReactions: cfgGet('judgeReactions', null),
+      botRoleIds: cfgGet('botRoleIds', []), addressMode: cfgGet('addressMode', 'both'), volunteer: !!cfgGet('volunteer', false), volunteerProbability: cfgGet('volunteerProbability', 1), volunteerWhitelistOnly: !!cfgGet('volunteerWhitelistOnly', false), volunteerWhitelist: cfgGet('volunteerWhitelist', []), judgeReactions: cfgGet('judgeReactions', null),
       greet: !!cfgGet('greet', true), memberCheck: !!cfgGet('memberCheck', false), backfill: !!cfgGet('backfill', false),
       backfillDone: chanMap(function (c) { return !!cfgGet('backfillDone:' + c, false); }),
       dmReplies: !!cfgGet('dmReplies', true),
@@ -1750,6 +1998,8 @@ function __chloeWire(Shell) {
       checkinGapMs: cfgGet('checkinGapMs', 86400000),
       checkinFavorites: cfgGet('checkinFavorites', []),
       checkinBlacklist: cfgGet('checkinBlacklist', []),
+      replyReference: cfgGet('replyReference', true) !== false, checkinPing: cfgGet('checkinPing', true) !== false, egressObserve: cfgGet('egressObserve', true) !== false,
+      longTextImage: (function () { var v = cfgGet('longTextImage', null); var th = (v && isFinite(Number(v.threshold))) ? Math.round(Number(v.threshold)) : 1500; return { on: !v || v.on !== false, threshold: Math.max(500, Math.min(4000, th)) }; })(),
       factMemory: !!cfgGet('factMemory', true),
       contradictionAware: !!cfgGet('contradictionAware', true),
       conversationMemory: cfgGet('conversationMemory', true) !== false,
@@ -1786,9 +2036,11 @@ function __chloeWire(Shell) {
       brain: brainMeter.snapshot(),
       image: !!cfgGet('image', false),
       imageQueueMax: cfgGet('imageQueueMax', 8),
+      imageQueueDepth: (function () { try { var e = engines[primaryChannel()]; return (e && typeof e.paintDepth === 'function') ? e.paintDepth() : 0; } catch (e2) { return 0; } })(),   // R3 headroom: live queue depth beside the max (room for N more = max - depth; old engines: absent)
       imageMemory: !!cfgGet('imageMemory', false),
       imageEnhanceOffer: !!cfgGet('imageEnhanceOffer', false),
       autoMod: !!cfgGet('autoMod', false), autoModRules: cfgGet('autoModRules', []),
+      modlogCats: cfgGet('modlogCats', null),   // P11: per-category modlog toggles (null = all on)
       engageMode: cfgGet('engageMode:' + primaryChannel(), cfgGet('engageMode', 'normal')),
       channelLang: cfgGet('channelLang:' + primaryChannel(), null),
       channels: channelList(),
@@ -1796,6 +2048,7 @@ function __chloeWire(Shell) {
       thoughtsFeeds: chanMap(function (c) { var t = cfgGet('thoughtsFeed:' + c, null); return t || undefined; }),
       newsFeeds: cfgGet('newsFeeds', []),
       newsPrompt: cfgGet('newsPrompt', null), newsPodcastPrompt: cfgGet('newsPodcastPrompt', null), newsPostTemplate: cfgGet('newsPostTemplate', null),
+      greetPrompt: cfgGet('greetPrompt', null), lullPrompt: cfgGet('lullPrompt', null), checkinPrompt: cfgGet('checkinPrompt', null), recapPrompt: cfgGet('recapPrompt', null),
       newsInContext: !!cfgGet('newsInContext', false),
       newsReview: !!cfgGet('newsReview', false),
       engageModes: chanMap(function (c) { return cfgGet('engageMode:' + c, cfgGet('engageMode', 'normal')); }),
@@ -1846,7 +2099,9 @@ function __chloeWire(Shell) {
     ['config.setTrustHardening', 'trustHardening', 'patch'],
     ['config.setBondLadder', 'bondLadder', 'patch'],
     ['config.setLullFiller', 'lullFiller', 'patch'], ['config.setCheckins', 'checkins', 'patch'],
+    ['config.setReplyReference', 'replyReference', 'patch'], ['config.setCheckinPing', 'checkinPing', 'patch'],
     ['config.setFeedbackLearning', 'feedbackLearning', 'patch'], ['config.setConversationMemory', 'conversationMemory', 'patch'],
+    ['config.setEgressObserve', 'egressObserve', 'patch'],
     ['config.setContradictionAware', 'contradictionAware', 'patch'], ['config.setFactMemory', 'factMemory', 'patch'],
     ['config.setMoodAware', 'moodAware', 'patch'], ['config.setChannelSummary', 'channelSummary', 'patch'],
     ['config.setAdaptivePace', 'adaptivePace', 'patch'], ['config.setWorkingMemory', 'workingMemory', 'patch'],
@@ -1858,6 +2113,7 @@ function __chloeWire(Shell) {
     ['config.setReflection', 'reflection', 'patch'], ['config.setEpisodicMemory', 'episodicMemory', 'patch'],
     ['config.setRelationshipTrust', 'relationshipTrust', 'patch'], ['config.setOwnAffect', 'ownAffect', 'patch'],
     ['config.setProceduralModes', 'proceduralModes', 'patch'], ['config.setReactionSummon', 'reactionSummon', 'patch'],
+    ['config.setVolunteerWhitelistOnly', 'volunteerWhitelistOnly', 'patch'],
     ['config.setHamRadio', 'hamRadio', 'patch'],
     ['config.setNewsInContext', 'newsInContext', 'patch'],
     ['config.setNewsReview', 'newsReview', 'patch']
@@ -1901,6 +2157,33 @@ function __chloeWire(Shell) {
         }
         cfgSet('botRoleIds', cleanR); patchEngines({ botRoleIds: cleanR });   // LIVE_PATCHABLE: applies without restart
         return Promise.resolve({ ok: true, value: { botRoleIds: cleanR } });
+      }
+      case 'config.setVolunteerProbability': {   // P14: 0..1 chance a prefilter-passing message reaches the judge (1 = every one)
+        var vp = Number(args && args.probability);
+        if (!isFinite(vp)) return Promise.resolve({ ok: false, reason: 'probability must be a number 0..1 (1 = always, 0 = never)' });
+        vp = Math.max(0, Math.min(1, vp));
+        cfgSet('volunteerProbability', vp); patchEngines({ volunteerProbability: vp });
+        return Promise.resolve({ ok: true, value: { volunteerProbability: vp } });
+      }
+      case 'config.setVolunteerWhitelist': {   // P14: array-replace the whitelist-only allowlist (ids validated, 200-cap)
+        var vw = (args && args.userIds);
+        if (!Array.isArray(vw)) return Promise.resolve({ ok: false, reason: 'userIds must be an array' });
+        var cleanV = [];
+        for (var vi = 0; vi < vw.length && cleanV.length < 200; vi++) {
+          var vid = String(vw[vi] || '').trim();
+          if (!/^\d{8,32}$/.test(vid)) continue;
+          if (cleanV.indexOf(vid) < 0) cleanV.push(vid);
+        }
+        cfgSet('volunteerWhitelist', cleanV); patchEngines({ volunteerWhitelist: cleanV });
+        return Promise.resolve({ ok: true, value: { volunteerWhitelist: cleanV } });
+      }
+      case 'config.setLongTextImage': {   // P16: long replies post as a rendered image card ({on, threshold 500..4000})
+        var lta = (args && typeof args === 'object') ? args : {};
+        var lth = Math.round(Number(lta.threshold));
+        if (!isFinite(lth)) lth = 1500;
+        var ltv = { on: lta.on !== false, threshold: Math.max(500, Math.min(4000, lth)) };
+        cfgSet('longTextImage', ltv); patchEngines({ longTextImage: ltv });
+        return Promise.resolve({ ok: true, value: { longTextImage: ltv } });
       }
       case 'config.setJudgeReactions': {   // curated volunteer-reaction allowlist ([] = react-votes disabled, text-only)
         var jr = (args && args.reactions);
@@ -1981,10 +2264,80 @@ function __chloeWire(Shell) {
       case 'config.setBeats': {
         var bl = (args && args.beats);
         if (!Array.isArray(bl)) return Promise.resolve({ ok: false, reason: 'beats must be an array' });
+        // P15: twin of the engine cron parser (same grammar, numbers only) — canon or null.
+        function cronFieldVals(part, lo, hi) {
+          var vals = {}, ok = true;
+          function add(n) { n = Math.round(n); if (!isFinite(n) || n < lo || n > hi) { ok = false; return; } if (n === 7 && hi === 7) n = 0; vals[n] = true; }
+          var segs = String(part == null ? '' : part).split(',');
+          if (!segs.length) return null;
+          for (var cs = 0; cs < segs.length; cs++) {
+            var cseg = segs[cs].trim(), cstep = 1, crange = cseg, csl = cseg.indexOf('/');
+            if (!cseg) return null;
+            if (csl >= 0) {
+              crange = cseg.slice(0, csl); cstep = Number(cseg.slice(csl + 1));
+              if (!isFinite(cstep) || Math.floor(cstep) !== cstep || cstep < 1) return null;
+            }
+            var ca = lo, cb = hi;
+            if (crange !== '*') {
+              var cdash = crange.indexOf('-');
+              if (cdash >= 0) {
+                ca = Number(crange.slice(0, cdash)); cb = Number(crange.slice(cdash + 1));
+                if (!isFinite(ca) || !isFinite(cb) || Math.floor(ca) !== ca || Math.floor(cb) !== cb || ca > cb) return null;
+              } else {
+                if (crange === '') return null;
+                ca = cb = Number(crange);
+                if (!isFinite(ca) || Math.floor(ca) !== ca) return null;
+              }
+            }
+            if (ca < lo || cb > hi) return null;
+            for (var cn = ca; cn <= cb; cn += cstep) add(cn);
+            if (!ok) return null;
+          }
+          var cout = Object.keys(vals).map(Number).sort(function (x, y) { return x - y; });
+          return cout.length ? cout : null;
+        }
+        function canonCron(text) {
+          var cparts = String(text == null ? '' : text).trim().split(/\s+/).filter(Boolean);
+          if (cparts.length !== 5) return null;
+          var CR = [{ lo: 0, hi: 59 }, { lo: 0, hi: 23 }, { lo: 1, hi: 31 }, { lo: 1, hi: 12 }, { lo: 0, hi: 7 }];
+          var FULL = [60, 24, 31, 12, 7], out = [];
+          for (var ci = 0; ci < 5; ci++) {
+            if (/[a-zA-Z]/.test(cparts[ci])) return null;
+            var cv = cronFieldVals(cparts[ci], CR[ci].lo, CR[ci].hi);
+            if (!cv) return null;
+            if (ci === 4 && cv.indexOf(7) >= 0) { cv = cv.filter(function (n) { return n !== 7; }); if (cv.indexOf(0) < 0) cv.push(0); cv.sort(function (x, y) { return x - y; }); }
+            var clo = CR[ci].lo, chi = (ci === 4 ? 6 : CR[ci].hi), cf;
+            if (cv.length >= FULL[ci]) cf = '*';
+            else {
+              var cd = (cv.length > 1) ? (cv[1] - cv[0]) : 1, cprog = true;
+              for (var ck = 2; ck < cv.length; ck++) if (cv[ck] - cv[ck - 1] !== cd) { cprog = false; break; }
+              if (!cprog) cf = cv.join(',');
+              else if (cv.length === 1) cf = String(cv[0]);
+              else if (cd === 1) cf = cv[0] + '-' + cv[cv.length - 1];
+              else if (cv[0] === clo && cv[cv.length - 1] + cd > chi) cf = '*/' + cd;
+              else cf = cv[0] + '-' + cv[cv.length - 1] + '/' + cd;
+            }
+            out.push(cf);
+          }
+          return out.join(' ');
+        }
         var cleanB = [];
         bl.forEach(function (b) {
           if (cleanB.length >= 200) return;   // re-validate: array-length cap (client cap is bypassable)
-          if (!b || !b.id || !b.intervalMs) return;
+          if (!b || !b.id) return;
+          var hasCron = (typeof b.cron === 'string' && b.cron.trim());
+          if (hasCron) {   // P15: cron wins over intervalMs; bad cron drops the beat like all bad beats
+            var cc = canonCron(b.cron);
+            if (!cc) return;
+            var oc = { id: String(b.id).slice(0, 80), cron: cc };
+            if (Array.isArray(b.texts) && b.texts.length) oc.texts = b.texts.slice(0, 20).map(function (t) { return String(t).slice(0, 2000); });
+            else if (b.text) oc.text = String(b.text).slice(0, 2000);
+            else if (b.prompt) oc.prompt = String(b.prompt).slice(0, 2000);
+            else return;   // a beat with nothing to say is dropped
+            if (b.activeWithinMs != null) oc.activeWithinMs = Number(b.activeWithinMs) || 0;
+            cleanB.push(oc); return;
+          }
+          if (!b.intervalMs) return;
           var o = { id: String(b.id).slice(0, 80), intervalMs: Number(b.intervalMs) || 0 };
           if (!o.intervalMs) return;
           if (Array.isArray(b.texts) && b.texts.length) o.texts = b.texts.slice(0, 20).map(function (t) { return String(t).slice(0, 2000); });
@@ -2123,6 +2476,18 @@ function __chloeWire(Shell) {
         patchEngines({ newsPrompt: cfgGet('newsPrompt', null), newsPodcastPrompt: cfgGet('newsPodcastPrompt', null), newsPostTemplate: cfgGet('newsPostTemplate', null) });
         return Promise.resolve({ ok: true, value: { prompt: cfgGet('newsPrompt', null), podcastPrompt: cfgGet('newsPodcastPrompt', null), template: cfgGet('newsPostTemplate', null) } });
       }
+      case 'config.setSocialPrompts': {   // F4: greet/lull/check-in/recap task templates (null clears to default; '' counts as default; engines never read these — brainCall attaches at call time, so no patchEngines)
+        var sKeys = ['greetPrompt', 'lullPrompt', 'checkinPrompt', 'recapPrompt'];
+        var sVals = [((args && ('greetPrompt' in args)) ? args.greetPrompt : undefined), ((args && ('lullPrompt' in args)) ? args.lullPrompt : undefined), ((args && ('checkinPrompt' in args)) ? args.checkinPrompt : undefined), ((args && ('recapPrompt' in args)) ? args.recapPrompt : undefined)];
+        for (var sxi = 0; sxi < 4; sxi++) {
+          var sv = sVals[sxi];
+          if (sv === undefined) continue;
+          if (sv === null) { cfgSet(sKeys[sxi], null); continue; }
+          sv = String(sv); if (!sv.trim()) sv = null; else if (sv.length > 2000) return Promise.resolve({ ok: false, reason: sKeys[sxi] + ' must be \u22642000 chars' });
+          cfgSet(sKeys[sxi], sv);
+        }
+        return Promise.resolve({ ok: true, value: { greetPrompt: cfgGet('greetPrompt', null), lullPrompt: cfgGet('lullPrompt', null), checkinPrompt: cfgGet('checkinPrompt', null), recapPrompt: cfgGet('recapPrompt', null) } });
+      }
       case 'config.setNewsFeeds': {   // F2: hourly sitemap rollup feeds (global array; engines filter by channelId)
         var chk = validateNewsFeeds(args && args.feeds, channelList());
         if (!chk.ok) return Promise.resolve({ ok: false, reason: chk.reason });
@@ -2257,13 +2622,75 @@ function __chloeWire(Shell) {
       case 'config.setAutoModRules': {
         var rules = (args && args.rules);
         if (!Array.isArray(rules)) return Promise.resolve({ ok: false, reason: 'rules must be an array' });
+        // G9 twin of engine regexUnsafeNested (wiring is a separate closure):
+        // nested-quantifier regexes ((a+)+ and kin) backtrack catastrophically.
+        function regexUnsafeNestedTwin(pattern) {
+          var s = String(pattern || '');
+          var depth = 0, innerQuant = [], escaped = false, inClass = false, prevSig = '';
+          for (var i = 0; i < s.length; i++) {
+            var ch = s[i];
+            if (escaped) { escaped = false; continue; }
+            if (ch === '\\') { escaped = true; continue; }
+            if (ch === '[' && !inClass) { inClass = true; continue; }
+            if (ch === ']' && inClass) { inClass = false; continue; }
+            if (inClass) continue;
+            var prev = prevSig; prevSig = ch;
+            if (ch === '(') { depth++; innerQuant[depth] = false; continue; }
+            if (ch === ')') {
+              var had = !!innerQuant[depth];
+              var nx = s[i + 1];
+              if (had && (nx === '+' || nx === '*' || nx === '{')) return true;
+              if (depth > 0) depth--;
+              continue;
+            }
+            if ((ch === '+' || ch === '*' || ch === '?') && depth > 0 && prev !== '(') innerQuant[depth] = true;
+          }
+          return false;
+        }
+        // R3 twin: param-type spec duplicated from engine.js AUTOMOD_PARAM_TYPES
+        // (same ranges/defaults; bad parse → defaults attached, fail-safe enforce).
+        var twinSpec = {
+          length: { max: { min: 1, max: 4000, def: 500 } },
+          caps: { maxAbs: { min: 0, max: 500, def: 50 }, pct: { min: 0, max: 100, def: 60 }, minCount: { min: 0, max: 500, def: 8 }, lower: { min: 0, max: 1, def: 0 } },
+          mentions: { max: { min: 1, max: 100, def: 5 } },
+          emotes: { max: { min: 1, max: 100, def: 15 } },
+          repeat: { minLen: { min: 0, max: 2000, def: 50 }, minUnique: { min: 1, max: 100, def: 3 }, maxReps: { min: 1, max: 100, def: 4 }, minGroup: { min: 1, max: 100, def: 2 } }
+        };
         var clean = [];
         rules.forEach(function (r) {
           if (clean.length >= 200) return;   // re-validate: array-length cap
-          if (!r || !r.pattern) return;
-          var type = (r.type === 'regex' || r.type === 'confusables' || r.type === 'link') ? r.type : 'text';
+          if (!r || (!r.pattern && !twinSpec[r.type])) return;
+          var type = (r.type === 'regex' || r.type === 'confusables' || r.type === 'link' || r.type === 'domain' || r.type === 'sensitive' || twinSpec[r.type]) ? r.type : 'text';
+          if (type === 'regex' && regexUnsafeNestedTwin(String(r.pattern || ''))) return;   // G9 twin: nested-quantifier regex goes inert here too (chat add-path refuses loudly; engine skips at enforce time)
           var action = (r.action === 'timeout' || r.action === 'softban' || r.action === 'clear' || r.action === 'warn') ? r.action : 'ignore';  // reversible only ('warn' = escalate)
           var o = { pattern: String(r.pattern).slice(0, 500), type: type, action: action };
+          if (twinSpec[type]) {
+            var spec = twinSpec[type], prm = {};
+            Object.keys(spec).forEach(function (k) { prm[k] = spec[k].def; });
+            String(r.pattern || '').split(/[\s,]+/).filter(Boolean).forEach(function (tok) {
+              var mm = tok.match(/^([A-Za-z]+)=(-?\d+)$/);
+              if (mm && spec[mm[1]]) { var vv = parseInt(mm[2], 10); if (isFinite(vv) && vv >= spec[mm[1]].min && vv <= spec[mm[1]].max) prm[mm[1]] = vv; }
+            });
+            o.pattern = Object.keys(spec).map(function (k) { return k + '=' + prm[k]; }).join(' ').slice(0, 500);
+            o.params = prm;
+          }
+          if (type === 'sensitive') {
+            // P10 twin: same word-list canon as engine parseSensitiveWords
+            // (leet fold + word split, no params); no usable words → drop the
+            // rule (chat add-path refuses with the remedy instead).
+            var swSeen = {}, swl = [];
+            // list-mode: @ maps to 'a' unconditionally (same as engine parseSensitiveWords)
+            var swNorm = String(r.pattern || '').toLowerCase().replace(/[\u200b-\u200d\ufeff]/g, '');
+            var swOut = '';
+            for (var swi = 0; swi < swNorm.length; swi++) { var swc = swNorm[swi]; swOut += ({ '4': 'a', '@': 'a', '3': 'e', '1': 'i', '!': 'i', '0': 'o', '7': 't', '+': 't', '5': 's', '$': 's', '8': 'b', '6': 'g', '9': 'g', '2': 'z' }[swc] || swc); }
+            swOut.replace(/[^a-z0-9]+/g, ' ').replace(/ +/g, ' ').trim().split(' ').forEach(function (n) {
+              if (!n || n.length > 60) return;
+              if (!swSeen[n]) { swSeen[n] = 1; swl.push(n); }
+            });
+            swl = swl.slice(0, 50);
+            if (!swl.length) return;
+            o.pattern = swl.join(' ').slice(0, 500); o.words = swl;
+          }
           if (r.durationMs) o.durationMs = Number(r.durationMs) || undefined;
           if (r.reason) o.reason = String(r.reason).slice(0, 500);
           clean.push(o);
@@ -2279,6 +2706,17 @@ function __chloeWire(Shell) {
         if (!(gk in GKEYS)) return Promise.resolve({ ok: false, reason: 'unknown gate "' + gk + '" (emoji, pings, everyone, links, channelLinks)' });
         cfgSet('gate:' + gk, !!(args && args.on));
         return Promise.resolve({ ok: true, value: { key: gk, on: !!(args && args.on) } });
+      }
+      case 'config.setModlogCats': {   // P11: single-category modlog toggle (panel Mod-log checkboxes; null/absent = all on)
+        var __mk = String((args && args.key) || '');
+        if (['member', 'config', 'reports', 'safety', 'audit', 'admin'].indexOf(__mk) < 0) return Promise.resolve({ ok: false, reason: 'unknown modlog category "' + __mk + '" (member, config, reports, safety, audit, admin)' });
+        var __mon = !!(args && args.on);
+        var __cur = cfgGet('modlogCats', null);
+        var __mlc = {};
+        ['member', 'config', 'reports', 'safety', 'audit', 'admin'].forEach(function (c) { __mlc[c] = !__cur || __cur[c] !== false; });
+        __mlc[__mk] = __mon;
+        cfgSet('modlogCats', __mlc); patchEngines({ modlogCats: __mlc });
+        return Promise.resolve({ ok: true, value: { key: __mk, on: __mon, modlogCats: __mlc } });
       }
       case 'config.setTimeAware':
         { var ta = !!(args && args.on); cfgSet('timeAware', ta);
@@ -2884,7 +3322,9 @@ function __chloeWire(Shell) {
           // re-records on the next pass (a stale `!chloe timers` line until then is cosmetic) and
           // kept card pointers avoid orphaning the live Discord card — dangle-safe anyway via 404→fresh.
           ['cursor:' + ch, 'roster:index', 'speaker:ring:' + ch, 'rhythm:' + ch, 'mood:' + ch,
-           'intent:' + ch, 'reminders:' + ch, 'afk:' + ch, 'highlights:' + ch, 'reacttally:' + ch,
+           'intent:' + ch, 'reminders:' + ch, 'afk:' + ch, 'highlights:' + ch, 'quotes:' + ch, 'karma:' + ch, 'starboard:' + ch, 'reports:' + ch, 'counting:' + ch, 'giveaway:' + ch, 'ticket:' + ch, 'quip:' + ch, 'blather:' + ch, 'airlock:' + ch, 'reacttally:' + ch, 'watch:' + ch,
+           'quarantine:afk:' + ch, 'quarantine:highlights:' + ch, 'quarantine:quotes:' + ch, 'quarantine:karma:' + ch, 'quarantine:starboard:' + ch, 'quarantine:reports:' + ch, 'quarantine:counting:' + ch, 'quarantine:giveaway:' + ch, 'quarantine:ticket:' + ch, 'quarantine:quip:' + ch, 'quarantine:blather:' + ch, 'quarantine:airlock:' + ch, 'quarantine:watch:' + ch,
+           'abuse:' + ch,
            'lull:' + ch, 'checkins:' + ch, 'beats:lastrun:' + ch, 'selfintents:' + ch, 'ownlines:' + ch, 'feedback:' + ch, 'todos:' + ch, 'skills:' + ch, 'arch:index:' + ch,
            'games:' + ch, 'wordle:' + ch, 'wordlestats:' + ch,
            'pendingact:' + ch, 'approveonce:' + ch, 'actsnooze:' + ch, 'actlog:' + ch,
@@ -2936,22 +3376,32 @@ function __chloeWire(Shell) {
   // nothing else, notably never the token. One list so the two can never drift apart.
   var BACKUP_CFG_KEYS = [
       'botUserId','botName','botAliases','botRoleIds','channelId','channels','dmChannels','addressMode','engageMode',
-      'volunteer','greet','backfill','memberCheck','image','imageQueueMax','imageMemory','imageEnhanceOffer','ackReactions','singleParagraph','toolsEnabled','converseEngine','trustHardening','bondLadder','judgeReactions',
+      'volunteer','greet','backfill','memberCheck','image','imageQueueMax','imageMemory','imageEnhanceOffer','ackReactions','singleParagraph','toolsEnabled','converseEngine','trustHardening','bondLadder','judgeReactions','volunteerProbability','volunteerWhitelistOnly','volunteerWhitelist',
       'lullFiller','checkins','lullPatienceMs','lullMinGapMs','checkinMinInteractions',
-      'checkinAbsenceMs','checkinPerUserGapMs','checkinGapMs','checkinFavorites','checkinBlacklist',
+      'checkinAbsenceMs','checkinPerUserGapMs','checkinGapMs','checkinFavorites','checkinBlacklist','checkinPing','egressObserve','replyReference','longTextImage','modlogCats','cmdMatrix','cmdCooldownMode','counting',
       'factMemory','moodAware','channelSummary','adaptivePace',
       'workingMemory','idleDeliberation','attentionManager','selfKnowledge','cleanOutput',
       'translate','deviceTime','exactTokens','episodeGraph','idleConsolidation','goalObjects',
       'reflection','episodicMemory','relationshipTrust','ownAffect','proceduralModes',
-      'reactionSummon','hamRadio','autoMod','autoModRules','commandPrefixes','beats','procRules','newsFeeds','newsPrompt','newsPodcastPrompt','newsPostTemplate','newsInContext','newsReview',
+      'reactionSummon','hamRadio','autoMod','autoModRules','linkAllow','inviteBlock','karma','starboard','commandPrefixes','beats','procRules','newsFeeds','newsPrompt','newsPodcastPrompt','newsPostTemplate','greetPrompt','lullPrompt','checkinPrompt','recapPrompt','newsInContext','newsReview',
       'actPolicy','actGrants',
-      'modList','serverMemberCount','timeAware','timezoneOffsetMins','personality',
+      'modList','serverMemberCount','timeAware','timezoneOffsetMins','personality','laneBudgets',
       'character','personaAnchor','noticeText','dmReplies','dmSessions','poolSize',
       'sendBudgetMs','sendMinGapMs','requestTokenBudget','typingRefreshMs','pollBusyCeilMs',
       'spawnBackoffMs','strikeDecayMs','strikeLadder','queenDeadAfterMs','archiveStale',
       'reactionTracking','reactionAutoHighlight','gate:emoji','gate:pings','gate:everyone',
       'gate:links','gate:channelLinks','autoResume','todoMaxPerUser','todoTextMax'
     ];
+  // AV-R4: tolerant backup key match — snake_case imports map to the canonical
+  // camelCase BACKUP_CFG_KEYS entry (hand-written or older-snake backups keep
+  // restoring). Unknown keys still drop (reported in dropped, never imported).
+  function snakeToCamelKey(k) { return String(k).replace(/_([a-z0-9])/g, function (m, c) { return String(c).toUpperCase(); }); }
+  function tolerantCfgKey(k, allowed) {
+    if (allowed[k]) return k;
+    var c = snakeToCamelKey(k);
+    if (c !== k && allowed[c]) return c;
+    return null;
+  }
   function exportState() {
     var snap = { _version: VERSION, _exported: new Date().toISOString(), _note: 'Chloe-bot state backup. Token is NOT included. Import via the panel System tab.' };
     // cfg keys (BACKUP_CFG_KEYS — everything except the token, which is never listed there)
@@ -3000,10 +3450,10 @@ function __chloeWire(Shell) {
       }
       // per-channel state keys
       ['cursor:'+ch,'speaker:ring:'+ch,'rhythm:'+ch,'mood:'+ch,'intent:'+ch,'reminders:'+ch,
-       'afk:'+ch,'highlights:'+ch,'reacttally:'+ch,'lull:'+ch,'checkins:'+ch,
+       'afk:'+ch,'highlights:'+ch,'quotes:'+ch,'karma:'+ch,'starboard:'+ch,'reports:'+ch,'reacttally:'+ch,'lull:'+ch,'checkins:'+ch,
        'beats:lastrun:'+ch,'modlog','chansum:'+ch,'epi:'+ch,'affect:'+ch,'work:'+ch,'news:'+ch,
        'delib:'+ch,'procmode:'+ch,'charmem','goals','consolidate:'+ch,'backfill:'+ch,'selfintents:'+ch,'ownlines:'+ch,'feedback:'+ch,'todos:'+ch,'skills:'+ch,
-       'games:'+ch,'wordle:'+ch,'wordlestats:'+ch,'actlog:'+ch,'aipass:'+ch,'thoughtcard:cmd','thoughtcard:feed'
+       'games:'+ch,'wordle:'+ch,'wordlestats:'+ch,'counting:'+ch,'giveaway:'+ch,'ticket:'+ch,'quip:'+ch,'blather:'+ch,'airlock:'+ch,'actlog:'+ch,'aipass:'+ch,'thoughtcard:cmd','thoughtcard:feed','watch:'+ch
       ].forEach(function (k) { var v = GM_getValue(NS + pfx + k, null); if (v != null) chData[k] = v; });
       channels[ch] = chData;
     });
@@ -3022,10 +3472,10 @@ function __chloeWire(Shell) {
   var IMPORT_ADDR = ['mention', 'name', 'both'];
   var IMPORT_CH_EXACT = ['roster:index', 'modlog', 'charmem', 'goals'];
   var IMPORT_CH_PREFIX = ['cursor:', 'speaker:ring:', 'rhythm:', 'mood:', 'intent:', 'reminders:',
-    'afk:', 'highlights:', 'reacttally:', 'lull:', 'checkins:', 'beats:lastrun:', 'chansum:',
+    'afk:', 'highlights:', 'quotes:', 'karma:', 'starboard:', 'reports:', 'reacttally:', 'lull:', 'checkins:', 'beats:lastrun:', 'chansum:',
     'epi:', 'affect:', 'work:', 'delib:', 'procmode:', 'consolidate:', 'backfill:', 'news:',
     'selfintents:', 'ownlines:', 'feedback:', 'todos:', 'skills:',
-    'games:', 'wordle:', 'wordlestats:', 'actlog:', 'aipass:', 'thoughtcard:'];
+    'games:', 'wordle:', 'wordlestats:', 'counting:', 'giveaway:', 'ticket:', 'quip:', 'blather:', 'airlock:', 'actlog:', 'aipass:', 'thoughtcard:', 'watch:'];
   function importKeyOk(k) {
     if (IMPORT_CH_EXACT.indexOf(k) >= 0) return true;
     for (var i = 0; i < IMPORT_CH_PREFIX.length; i++) { if (k.indexOf(IMPORT_CH_PREFIX[i]) === 0) return true; }
@@ -3037,7 +3487,8 @@ function __chloeWire(Shell) {
     var allowed = {};
     BACKUP_CFG_KEYS.forEach(function (k) { allowed[k] = true; });
     var cfg = {}, src = (data && data.cfg && typeof data.cfg === 'object') ? data.cfg : {};
-    Object.keys(src).forEach(function (k) {
+    Object.keys(src).forEach(function (k0) {
+      var k = k0, v = src[k0];
       var mG = k.match(/^chanGate:(\d{15,25})$/);
       if (mG) {
         var gv = src[k];
@@ -3056,8 +3507,9 @@ function __chloeWire(Shell) {
         if (mPC[1] === 'thoughtsFeed') { if (/^\d{15,25}$/.test(String(src[k] || ''))) cfg[k] = String(src[k]); else dropped.push('cfg:' + k); return; }
         dropped.push('cfg:' + k); return;
       }
+      // AV-R4: snake_case tolerant match for BACKUP_CFG_KEYS (unknowns still drop).
+      if (!allowed[k]) { var __tk = tolerantCfgKey(k, allowed); if (__tk) k = __tk; }
       if (k === 'token' || !allowed[k]) { dropped.push('cfg:' + k); return; }   // never the token, never unknown keys
-      var v = src[k];
       if (k === 'addressMode') { if (IMPORT_ADDR.indexOf(v) >= 0) cfg[k] = v; else dropped.push('cfg:' + k); return; }
       if (k === 'engageMode' || k.indexOf('engageMode:') === 0) { if (IMPORT_ENGAGE.indexOf(v) >= 0) cfg[k] = v; else dropped.push('cfg:' + k); return; }
       if (k === 'modList') { if (Array.isArray(v)) cfg[k] = v.filter(function (x) { return typeof x === 'string' && x; }); else dropped.push('cfg:' + k); return; }
@@ -3075,7 +3527,20 @@ function __chloeWire(Shell) {
         } else dropped.push('cfg:' + k);
         return;
       }
-      if (k === 'checkinFavorites' || k === 'checkinBlacklist') { if (Array.isArray(v)) cfg[k] = v.filter(function (x) { return /^\d{8,32}$/.test(String(x).trim()); }).map(function (x) { return String(x).trim(); }).slice(0, 200); else dropped.push('cfg:' + k); return; }
+      if (k === 'checkinFavorites' || k === 'checkinBlacklist' || k === 'volunteerWhitelist') { if (Array.isArray(v)) cfg[k] = v.filter(function (x) { return /^\d{8,32}$/.test(String(x).trim()); }).map(function (x) { return String(x).trim(); }).slice(0, 200); else dropped.push('cfg:' + k); return; }
+      if (k === 'volunteerProbability') {   // P14: finite number clamped 0..1 (junk dropped, never a surprise 0 = silence)
+        if (typeof v === 'number' && isFinite(v)) cfg[k] = Math.max(0, Math.min(1, v)); else dropped.push('cfg:' + k); return;
+      }
+      if (k === 'laneBudgets') {   // AV-R1: {lane: tokens} per-lane caps (junk lanes dropped, never a surprise 0)
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          var __lb = {}, __lok = false;
+          Object.keys(v).forEach(function (lk) {
+            var n = Number(v[lk]);
+            if (typeof lk === 'string' && lk && lk.length <= 32 && isFinite(n) && n >= 0 && n <= 5000) { __lb[lk] = Math.floor(n); __lok = true; }
+          });
+          if (__lok) cfg[k] = __lb; else dropped.push('cfg:' + k);
+        } else dropped.push('cfg:' + k); return;
+      }
       if (k === 'actPolicy') { if (v === 'allow' || v === 'ask' || v === 'deny') cfg[k] = v; else dropped.push('cfg:' + k); return; }
       if (k === 'actGrants') {
         if (typeof ChloeModAudit !== 'undefined' && ChloeModAudit.validateGrants && Array.isArray(v)) cfg[k] = ChloeModAudit.validateGrants(v);
@@ -3088,9 +3553,82 @@ function __chloeWire(Shell) {
       if (k in REACH_BOUNDS) { var rb = REACH_BOUNDS[k]; if (typeof v === 'number' && isFinite(v) && v >= rb[0] && v <= rb[1]) cfg[k] = v; else dropped.push('cfg:' + k); return; }
       if (k === 'commandPrefixes') { if (Array.isArray(v)) cfg[k] = v.filter(function (x) { return typeof x === 'string' && x; }); else dropped.push('cfg:' + k); return; }
       if (k === 'autoModRules' || k === 'beats' || k === 'procRules') { if (Array.isArray(v)) cfg[k] = v; else dropped.push('cfg:' + k); return; }
+      if (k === 'linkAllow') { if (Array.isArray(v)) cfg[k] = v.filter(function (x) { return typeof x === 'string' && x; }).slice(0, 200); else dropped.push('cfg:' + k); return; }
+      if (k === 'inviteBlock') {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          cfg[k] = { on: !!v.on, bypass: (Array.isArray(v.bypass) ? v.bypass : []).filter(function (x) { return /^\d{8,32}$/.test(String(x)); }).slice(0, 200) };
+        } else dropped.push('cfg:' + k);
+        return;
+      }
+      if (k === 'modlogCats') {   // P11: object of six category booleans (absent key = all on; never throws)
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          var __mc = {};
+          var __cats = ['member', 'config', 'reports', 'safety', 'audit', 'admin'];
+          for (var __mi = 0; __mi < __cats.length; __mi++) { var __ck = __cats[__mi]; __mc[__ck] = (v[__ck] === false) ? false : true; }
+          cfg[k] = __mc;
+        } else dropped.push('cfg:' + k);
+        return;
+      }
+      if (k === 'longTextImage') {   // P16: {on, threshold 500..4000} (junk dropped, never a surprise off)
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          var lth2 = Math.round(Number(v.threshold)); if (!isFinite(lth2)) lth2 = 1500;
+          cfg[k] = { on: v.on !== false, threshold: Math.max(500, Math.min(4000, lth2)) };
+        } else dropped.push('cfg:' + k);
+        return;
+      }
+      if (k === 'cmdMatrix') {   // P12: per-verb {off, channels[], users[], restrict} (null/absent = open; unknown verbs kept, engine ignores)
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          var __cm2 = {};
+          Object.keys(v).forEach(function (vk) {
+            var ve = v[vk];
+            if (!ve || typeof ve !== 'object' || Array.isArray(ve)) return;
+            function __cmj(a) { return (Array.isArray(a) ? a : []).filter(function (x) { return /^\d{8,32}$/.test(String(x)); }).map(String).slice(0, 200); }
+            __cm2[vk] = { off: ve.off === true, channels: __cmj(ve.channels), users: __cmj(ve.users), restrict: (/^\d{8,32}$/.test(String(ve.restrict || '')) ? String(ve.restrict) : null) };
+          });
+          cfg[k] = __cm2;
+        } else dropped.push('cfg:' + k);
+        return;
+      }
+      if (k === 'cmdCooldownMode') {   // R10: per-verb 'stall' (null/absent = all discard; unknown verbs kept, engine ignores)
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          var __cdm2 = {};
+          Object.keys(v).forEach(function (vk) { if (v[vk] === 'stall') __cdm2[vk] = 'stall'; });
+          cfg[k] = __cdm2;
+        } else dropped.push('cfg:' + k);
+        return;
+      }
+      if (k === 'counting') {   // P5: {on, base} (absent = off/base-10)
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          var __cbn = Number(v.base); if ([2, 8, 10, 16, 36].indexOf(__cbn) < 0) __cbn = 10;
+          cfg[k] = { on: !!v.on, base: __cbn };
+        } else dropped.push('cfg:' + k);
+        return;
+      }
+      if (k === 'karma') {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          var __ka = (Array.isArray(v.add) ? v.add : []).filter(function (x) { return typeof x === 'string' && x && x.length <= 16; }).slice(0, 50);
+          var __kd = (Array.isArray(v.del) ? v.del : []).filter(function (x) { return typeof x === 'string' && x && x.length <= 16; }).slice(0, 50);
+          var __kb = (Array.isArray(v.block) ? v.block : []).filter(function (x) { var sid = String(x == null ? '' : x); if (sid.length < 8 || sid.length > 32) return false; for (var qi = 0; qi < sid.length; qi++) if (sid[qi] < '0' || sid[qi] > '9') return false; return true; }).map(function (x) { return String(x); }).slice(0, 200);
+          cfg[k] = { on: !!v.on, add: __ka, del: __kd, block: __kb };
+        } else dropped.push('cfg:' + k);
+        return;
+      if (k === 'starboard') {
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          var __sc = String(v.channel || '');
+          if (__sc && !/^\d{8,32}$/.test(__sc)) { dropped.push('cfg:' + k); return; }
+          var __st = (typeof v.threshold === 'number') ? v.threshold : 5;
+          var __se = String(v.emote || '').trim().slice(0, 16) || '⭐';
+          var __sk = (typeof v.karmaGain === 'number') ? v.karmaGain : 3;
+          if (!(__st >= 1 && __st <= 100) || !(__sk >= 0 && __sk <= 100)) { dropped.push('cfg:' + k); return; }
+          cfg[k] = { channel: __sc, threshold: Math.floor(__st), emote: __se, karmaGain: Math.floor(__sk) };
+        } else dropped.push('cfg:' + k);
+        return;
+      }
+      }
       if (k === 'newsFeeds') { var __nv = validateNewsFeeds(v, null); if (__nv.ok) cfg[k] = __nv.feeds; else dropped.push('cfg:' + k); return; }
       if (k === 'newsPrompt' || k === 'newsPodcastPrompt') { if (v == null) cfg[k] = null; else if (typeof v === 'string' && v.length <= 2000) cfg[k] = v; else dropped.push('cfg:' + k); return; }
       if (k === 'newsPostTemplate') { if (v == null) cfg[k] = null; else if (typeof v === 'string' && v.length <= 500) cfg[k] = v; else dropped.push('cfg:' + k); return; }
+      if (k === 'greetPrompt' || k === 'lullPrompt' || k === 'checkinPrompt' || k === 'recapPrompt') { if (v == null) cfg[k] = null; else if (typeof v === 'string' && v.length <= 2000) cfg[k] = (!v.trim() ? null : v); else dropped.push('cfg:' + k); return; }
       cfg[k] = v;
     });
     var topLevel = {}, tls = (data && data.topLevel && typeof data.topLevel === 'object') ? data.topLevel : {};
@@ -3165,7 +3703,8 @@ function __chloeWire(Shell) {
       writes: cls.writes.length,
       writeKeys: cls.writes.slice(0, 12).map(function (w) { return w.k; }),
       quarantined: { beats: qn('beats'), autoModRules: qn('autoModRules'), procRules: qn('procRules') },
-      skipped: cls.skipped, dropped: cls.dropped.length,
+      skipped: cls.skipped.length, skippedKeys: (cls.skipped || []).slice(0, 12),
+      dropped: cls.dropped.length, droppedKeys: (cls.dropped || []).slice(0, 40),   // P18: the check lists WHAT was dropped, not just how many
       channels: cls.channels.length, topLevel: cls.topLevel.length
     } };
   }

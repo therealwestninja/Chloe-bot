@@ -115,6 +115,8 @@ try {
     ck('N5b-save', !!sent && sent.length === 1 && sent[0].site === 'https://kotaku.com' && newsDirty === false && lastNewsFeeds.length === 1 && refreshed === true, JSON.stringify(sent && sent[0]));
     const removeBtn = [...newsCards()[0].querySelectorAll('button')].filter(b => b.textContent === 'remove')[0];
     removeBtn.click();
+    ck('N5b-remove-arms', removeBtn.textContent === 'Remove source?' && newsDrafts.length === 1, 'label=' + removeBtn.textContent);
+    removeBtn.click();
     ck('N5b-remove', newsDrafts.length === 0 && newsDirty === true, 'drafts=' + newsDrafts.length);
   } finally { window.confirm = realConfirm; }
   // N5d — Test button on a mistyped card fails locally (nothing sent, button untouched)

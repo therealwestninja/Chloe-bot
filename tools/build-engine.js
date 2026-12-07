@@ -1,4 +1,4 @@
-// Build the engine bundle the shell installs: engine.js + tabbridge.js + wiring.js.
+// Build the engine bundle the shell installs: games + wordle-lists + wordle + modaudit + engine + tabbridge + wiring.
 // Run from the perchance agent tools: paste this file's body into execute_js (it has
 // no path runner; the `fs` global is the workspace). Reads ENGINE_BUNDLE_VERSION
 // from main.pjs, writes src/engine.bundle.js (checked in — the panel fetches it and
@@ -8,7 +8,7 @@ const vm = main.match(/ENGINE_BUNDLE_VERSION\s*=\s*"([^"]+)"/);
 if (!vm) throw new Error('ENGINE_BUNDLE_VERSION not found in main.pjs');
 const ver = vm[1];
 const parts = ['src/engine/games.js', 'src/engine/wordle-lists.js', 'src/engine/wordle.js', 'src/engine/modaudit.js', 'src/engine/engine.js', 'src/engine/tabbridge.js', 'src/engine/wiring.js'];
-let out = '/* CHLOE_ENGINE_BUNDLE version=' + ver + ' parts=engine,tabbridge,wiring — installed by chloe-shell via __installEngine */\n';
+let out = '/* CHLOE_ENGINE_BUNDLE version=' + ver + ' parts=games,wordle-lists,wordle,modaudit,engine,tabbridge,wiring — installed by chloe-shell via __installEngine */\n';
 for (const p of parts) {
   const src = await fs.readTextFile(p);
   out += '\n/* ---- ' + p + ' (' + src.length + ' bytes) ---- */\n' + src;
