@@ -20,7 +20,7 @@
 // @run-at       document-idle
 // ==/UserScript==
 
-/* chloe-shell — thin stable userscript shell (v1.0).
+/* chloe-shell — thin stable userscript shell (v1.4).
  *
  * This file intentionally contains NO engine logic: no commands, no polling, no
  * memory, no AI. It provides:
