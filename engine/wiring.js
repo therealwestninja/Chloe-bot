@@ -1,20 +1,19 @@
 // ===================================================================================
 // chloe wiring — engine + control link + GM adapters (SHIPPED IN THE ENGINE BUNDLE).
 // Runs inside the shell userscript scope (GM_* globals visible). Installed by the
-// shell via __installEngine; Shell = { LINKWIN, tabRole, engineVersion }.
+// shell via __installEngine; Shell = { LINKWIN, engineVersion }.
 // This file is the old bridge body with only the seam changed: IIFE -> __chloeWire,
-// top-frame guard + LINKWIN + TAB_ROLE now come from the shell.
+// top-frame guard and LINKWIN come from the shell.
 // ===================================================================================
 function __chloeWire(Shell) {
   'use strict';
   var LINKWIN = Shell.LINKWIN;
-  var TAB_ROLE = Shell.tabRole;
+  var RUN_MODE = 'single';
   var NS = 'chloe:';
   var VERSION = Shell.engineVersion;
   var API = 'https://discord.com/api/v10';
   var UA = 'DiscordBot (https://github.com/therealwestninja, 1.0)';
-  var tickTimer = null, helloTimer = null;
-  var workerSelfHealTried = false;   // one-shot: a worker-roled tab that turns out to host the panel reclaims queen
+  var helloTimer = null;
 
   function cfgGet(k, d) { var v = GM_getValue(NS + 'cfg:' + k, null); return v == null ? d : v; }
   // Arbitrary semantic-injection store (DESIGN-semantic-inject.md): a map of id -> {id,text,priority,ttlMs,at}.
@@ -23,6 +22,12 @@ function __chloeWire(Shell) {
   function semInjectUpsert(entry) { var m = semInjectMap(); m[entry.id] = entry; GM_setValue(NS + 'seminject:map', m); }
   function semInjectDrop(id) { var m = semInjectMap(); if (m[id]) { delete m[id]; GM_setValue(NS + 'seminject:map', m); } }
   function cfgSet(k, v) { GM_setValue(NS + 'cfg:' + k, v); }
+  // v170 treeshake follow-up: the bondLadder/relationshipTrust toggles were removed in
+  // v169; delete any operator-stored values so no dead cfg keys linger in GM storage.
+  // Idempotent + cheap (two reads per boot); see src/TREESHAKE.md.
+  // v178: trustHardening + the deferredIntents lane sunset the same way (user-directed drops).
+  // v191: newsDescribeImages — automatic news-lane vision-describe removed (by-request only).
+  ['bondLadder', 'relationshipTrust', 'trustHardening', 'deferredIntents', 'newsDescribeImages'].forEach(function (k) { try { if (typeof GM_getValue === 'function' && GM_getValue(NS + 'cfg:' + k, null) != null) GM_deleteValue(NS + 'cfg:' + k); } catch (eDead) {} });
   // Rule S S6/R1: one first-settles-wins factory — eight GM-transport timeouts
   // carried the same `var settled` + settle-guard pair (names differed, bodies identical).
   function settleOnce(resolve) { var done = false; return function (v) { if (done) return; done = true; resolve(v); }; }
@@ -54,6 +59,22 @@ function __chloeWire(Shell) {
     if (warnedKeys7065[key]) return null;
     warnedKeys7065[key] = true; return traceErr(tag, msg);
   }
+  // v197: errors the code deliberately swallows (fail-open lanes) still deserve a
+  // debug-tier trace. noteSwallowed records to the error ring (diag.errors) AND
+  // pushes a 'dbg' event the panel paints ONLY when "show debug lines" is on.
+  // Deduped per exact message for 60s so a hot failure path cannot flood the feed.
+  var swallowSeen = {};
+  function noteSwallowed(where, err) {
+    try {
+      var msg = where + ': ' + scrubPII(String((err && err.message) || err || 'unknown')).slice(0, 220);
+      var now = Date.now();
+      if (swallowSeen[msg] && now - swallowSeen[msg] < 60000) return;
+      if (Object.keys(swallowSeen).length > 1000) swallowSeen = {};
+      swallowSeen[msg] = now;
+      traceErr('swallow', '[swallowed] ' + msg);
+      pushEvent('dbg', '[swallowed] ' + msg);
+    } catch (e) {}
+  }
   // Diagnostics hygiene: a diag dump may be pasted into a public GitHub issue, so strip PII that is NOT needed to
   // debug the bot — IP addresses, emails, and the user/locale/country/region fields Discord error bodies can carry.
   // Error CODES are deliberately KEPT (see errBrief) — they are what you need, and carry no personal data.
@@ -65,6 +86,21 @@ function __chloeWire(Shell) {
     t = t.replace(/("(?:locale|country|region|email|phone|ip|real_name|username_global)"\s*:\s*)"[^"]*"/gi, '$1"[redacted]"');  // known PII JSON fields in an embedded body
     return t;
   }
+  // v187: field-level Discord form errors ("content: Must not be empty") — the
+  // part of a 50035 that names the actual problem. Messages only, never the
+  // submitted values (_value stays unread), capped, PII-scrubbed.
+  function errFieldNotes(body) {
+    var notes = [];
+    (function walk(node, path) {
+      if (!node || typeof node !== 'object' || notes.length >= 3) return;
+      if (Array.isArray(node._errors)) {
+        node._errors.forEach(function (er) { if (notes.length < 3 && er && er.message) notes.push((path || 'body') + ': ' + String(er.message)); });
+        return;
+      }
+      Object.keys(node).forEach(function (k) { if (k !== '_errors') walk(node[k], path ? path + '.' + k : k); });
+    })((body && body.errors) || null, '');
+    return notes.map(function (n) { return scrubPII(n).slice(0, 120); });
+  }
   // A compact, PII-FREE rendering of a Discord error body for diagnostics: keep the error CODE + short message (what
   // surfaces the problem), drop everything else (user objects, field-level `errors` that can carry names/locale/etc.).
   function errBrief(body) {
@@ -73,6 +109,8 @@ function __chloeWire(Shell) {
     if (body.code != null) parts.push('code=' + body.code);
     if (body.message) parts.push('msg="' + scrubPII(String(body.message)).slice(0, 200) + '"');
     if (body.retry_after != null) parts.push('retry_after=' + body.retry_after);
+    var fn = errFieldNotes(body);   // v187: + field messages (e.g. content: Must not be empty) — values never included
+    if (fn.length) parts.push('fields: ' + fn.join('; '));
     return parts.length ? '{' + parts.join(' ') + '}' : '';
   }
   // Bootstrap log: console.log + pushEvent so messages appear in both the browser console
@@ -169,6 +207,46 @@ function __chloeWire(Shell) {
     try { v = GM_getValue(key, null); } catch (eG) { return null; }
     if (typeof v === 'string') { try { v = JSON.parse(v); } catch (eJ) { return null; } }
     return v;
+  }
+  // R4: alias count + skill-gate summary per channel (sync GM read like the act
+  // keys above; the status builder is sync, engines clean shapes on read).
+  // R7: switch front summary per channel (sync GM read; malformed -> null, engines clean on read).
+  function switchFrontFor(ch) {
+    try {
+      var v = gmJson(NS + prefixFor(ch) + 'switch:' + ch);
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+      var f = (v.front && typeof v.front === 'object' && !Array.isArray(v.front)) ? v.front : null;
+      if (!f || !Array.isArray(f.ids) || !f.ids.length) return null;
+      var ids = f.ids.filter(function (x) { return /^\d{15,25}$/.test(String(x)); }).map(String);
+      if (!ids.length) return null;
+      var nm = Array.isArray(f.names) ? f.names.map(function (x) { return String(x).slice(0, 60); }) : [];
+      while (nm.length < ids.length) nm.push(ids[nm.length]);
+      return { ids: ids, names: nm, at: (typeof f.at === 'number' && isFinite(f.at)) ? f.at : 0, voice: (v.voice === 'latch' || v.voice === 'front') ? v.voice : 'off' };
+    } catch (e) { return null; }
+  }
+  function aliasCountFor(ch) {
+    try {
+      var v = gmJson(NS + prefixFor(ch) + 'alias:' + ch);
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return 0;
+      return Object.keys(v).length;
+    } catch (e) { return 0; }
+  }
+  function skillgateSummaryFor(ch) {
+    var out = { disabled: 0, groups: {} };
+    try {
+      var v = gmJson(NS + prefixFor(ch) + 'skillgate:' + ch);
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return out;
+      var sk = (v.skills && typeof v.skills === 'object' && !Array.isArray(v.skills)) ? v.skills : {};
+      Object.keys(sk).forEach(function (k) { if (sk[k] && sk[k].enabled === false) out.disabled++; });
+      var gr = (v.groups && typeof v.groups === 'object' && !Array.isArray(v.groups)) ? v.groups : {};
+      ['channel work', 'review', 'server knowledge'].forEach(function (g) {
+        var ge = gr[g] || gr[Object.keys(gr).filter(function (k) { return String(k).toLowerCase() === g; })[0]];
+        var chs = (ge && Array.isArray(ge.channels)) ? ge.channels.length : 0;
+        var us = (ge && Array.isArray(ge.users)) ? ge.users.length : 0;
+        if (chs || us) out.groups[g] = { channels: chs, users: us };
+      });
+    } catch (e) {}
+    return out;
   }
   // A1: held autonomous actions per channel (bundle v12+), read defensively.
   function pendingActFor(ch) {
@@ -338,6 +416,553 @@ function __chloeWire(Shell) {
       return body;
     });
   }
+  // ---- S1 gateway client (Adapter B transport) ---------------------------------------
+  // hello → identify/resume → heartbeat/ack → READY, plus an INTERACTION_CREATE
+  // queue that S3 will consume. Plain WebSocket only: no new GM grants, no shell
+  // change. Parser-safe (same discipline as the rest of wiring): the socket
+  // constructor is injected (deps.WS) so headless harnesses can drive a fake.
+  // Fail-loud posture: reconnects, invalid sessions, and queue overflows are
+  // traced with counts — a sleeping laptop misses interactions, never silently.
+  var GATEWAY_URL = 'wss://gateway.discord.gg/?v=10&encoding=json';
+  var GATEWAY_QUEUE_CAP = 50;
+  function createGatewayClient(deps, hooks) {
+    deps = deps || {};
+    hooks = hooks || {};
+    // GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES. No privileged content intent needed for hints.
+    var intents = 1 | (1 << 9) | (1 << 12);
+    var WS = deps.WS || ((typeof WebSocket !== 'undefined') ? WebSocket : null);
+    var now = deps.now || function () { return Date.now(); };
+    var later = deps.setTimeout || function (fn, ms) { return setTimeout(fn, ms); };
+    var unlater = deps.clearTimeout || function (t) { return clearTimeout(t); };
+    var every = deps.setInterval || function (fn, ms) { return setInterval(fn, ms); };
+    var unevery = deps.clearInterval || function (t) { return clearInterval(t); };
+    function say(tag, msg) { try { (hooks.trace || function () {})(tag, msg); } catch (e) {} }
+    var st = { ws: null, state: 'off', seq: null, sessionId: null, resumeUrl: null, helloAt: 0, connectAt: 0, misses: 0, dropped: 0, queue: [], hbTimer: null, retryTimer: null, backoffMs: 5000, lastTypes: [] };
+    function noteType(t) { st.lastTypes.push(String(t || '?')); if (st.lastTypes.length > 5) st.lastTypes.shift(); }
+    function heartbeat() { if (st.ws) { try { st.ws.send(JSON.stringify({ op: 1, d: st.seq })); } catch (e) { say('gateway', 'heartbeat send failed: ' + ((e && e.message) || e)); } } }
+    function clearTimers() {
+      if (st.hbTimer) { try { unevery(st.hbTimer); } catch (e) {} st.hbTimer = null; }
+      if (st.retryTimer) { try { unlater(st.retryTimer); } catch (e) {} st.retryTimer = null; }
+    }
+    function scheduleReconnect(why) {
+      if (st.state === 'off') return;
+      st.state = 'waiting';
+      st.misses++;
+      say('gateway', 'reconnect in ' + Math.round(st.backoffMs / 1000) + 's (' + why + '; miss #' + st.misses + ' — interactions during downtime are NOT recoverable, fail-loud)');
+      st.retryTimer = later(function () { st.retryTimer = null; open(); }, st.backoffMs);
+      st.backoffMs = Math.min(st.backoffMs * 2, 60000);
+    }
+    function identify() {
+      var tok = null;
+      try { tok = hooks.token ? hooks.token() : null; } catch (e) { tok = null; }
+      if (!tok) { say('gateway', 'identify refused: no bot token set'); return false; }
+      var payload;
+      if (st.sessionId) payload = { op: 6, d: { token: tok, session_id: st.sessionId, seq: st.seq } };
+      else payload = { op: 2, d: { token: tok, intents: intents, properties: { os: 'linux', browser: 'chloe-bridge', device: 'chloe-bridge' } } };
+      try { st.ws.send(JSON.stringify(payload)); } catch (e) { say('gateway', (st.sessionId ? 'resume' : 'identify') + ' send failed: ' + ((e && e.message) || e)); return false; }
+      return true;
+    }
+    function onMessage(ev) {
+      var msg = null;
+      try { msg = JSON.parse(ev.data); } catch (e) { say('gateway', 'unparseable frame, ignored'); return; }
+      if (!msg || typeof msg.op !== 'number') return;
+      if (msg.op === 10) {
+        st.helloAt = now();
+        var iv = (msg.d && msg.d.heartbeat_interval) || 41250;
+        if (st.hbTimer) { try { unevery(st.hbTimer); } catch (e) {} }
+        heartbeat();
+        st.hbTimer = every(heartbeat, iv);
+        st.backoffMs = 5000;
+        identify();
+      } else if (msg.op === 11) { /* heartbeat ack — the loop is alive */ }
+      else if (msg.op === 0) {
+        if (msg.s != null) st.seq = msg.s;
+        noteType(msg.t);
+        if (msg.t === 'MESSAGE_CREATE') {
+          try { if (hooks.onMessageCreate) hooks.onMessageCreate(msg.d); }
+          catch (e) { say('gateway', 'message wake handler failed; REST polling remains active'); }
+        } else if (msg.t === 'READY') {
+          st.state = 'open';
+          try { st.sessionId = msg.d && msg.d.session_id; } catch (e) {}
+          try { st.resumeUrl = msg.d && msg.d.resume_gateway_url; } catch (e) {}
+          say('gateway', 'READY (session ' + (st.sessionId || '?') + ')');
+        } else if (msg.t === 'RESUMED') { st.state = 'open'; say('gateway', 'RESUMED'); }
+        else if (msg.t === 'INTERACTION_CREATE') {
+          if (st.queue.length >= GATEWAY_QUEUE_CAP) { st.queue.shift(); st.dropped++; say('gateway', 'interaction queue full — oldest dropped (dropped=' + st.dropped + ')'); }
+          st.queue.push({ at: now(), data: msg.d });
+          say('gateway', 'INTERACTION_CREATE queued (queue=' + st.queue.length + ')');
+          try { if (hooks.onInteraction) hooks.onInteraction(msg.d); } catch (e) {}
+        }
+      } else if (msg.op === 7) { say('gateway', 'server asked reconnect'); try { if (st.ws) st.ws.close(); } catch (e) {} scheduleReconnect('op7'); }
+      else if (msg.op === 9) {
+        var resumable = !!(msg.d);
+        say('gateway', 'invalid session (resumable=' + resumable + ')');
+        if (!resumable) { st.sessionId = null; st.seq = null; }
+        scheduleReconnect('op9');
+      }
+    }
+    function open() {
+      if (!WS) { say('gateway', 'no WebSocket constructor available'); return false; }
+      try { if (st.ws) { try { st.ws.close(); } catch (e) {} } } catch (e) {}
+      clearTimers();
+      st.state = 'connecting';
+      st.connectAt = now();
+      var url = st.resumeUrl || GATEWAY_URL;
+      var sock;
+      try { sock = new WS(url); } catch (e) { say('gateway', 'connect threw: ' + ((e && e.message) || e)); scheduleReconnect('connect-threw'); return false; }
+      st.ws = sock;
+      sock.onmessage = function (ev) { if (st.ws === sock && st.state !== 'off') onMessage(ev); };
+      sock.onerror = function () { say('gateway', 'socket error'); };
+      sock.onclose = function () { if (st.state === 'off') return; say('gateway', 'socket closed'); try { if (st.ws) st.ws.close(); } catch (e) {} st.ws = null; scheduleReconnect('close'); };
+      return true;
+    }
+    return {
+      start: function () { if (st.state === 'open' || st.state === 'connecting') return status(); return open() ? status() : status(); },
+      stop: function () { st.state = 'off'; clearTimers(); try { if (st.ws) st.ws.close(); } catch (e) {} st.ws = null; return status(); },
+      status: function () { return status(); },
+      queuePeek: function () {
+        return st.queue.slice(-5).map(function (q) {
+          var d = q.data || {};
+          var name = null;
+          try { name = d.data && d.data.name; } catch (e) {}
+          if (!name) { try { name = d.data && d.data.custom_id; } catch (e2) {} }
+          return { at: q.at, id: d.id || null, type: (d.type != null ? d.type : null), name: name ? String(name).slice(0, 40) : null };
+        });
+      },
+      queueTake: function (id) {
+        if (!st.queue.length) return null;
+        if (id != null) {
+          for (var i = st.queue.length - 1; i >= 0; i--) {
+            if (st.queue[i] && st.queue[i].data && String(st.queue[i].data.id) === String(id)) {
+              var got = st.queue.splice(i, 1)[0];
+              return got;
+            }
+          }
+          return null;
+        }
+        return st.queue.shift();
+      },
+      queueList: function () { return st.queue.slice(); },
+      queueClear: function () { var n = st.queue.length; st.queue = []; return n; }
+    };
+    function status() { return { state: st.state, seq: st.seq, sessionId: st.sessionId ? true : false, queueLen: st.queue.length, queueCap: GATEWAY_QUEUE_CAP, misses: st.misses, dropped: st.dropped, lastTypes: st.lastTypes.slice(), helloAt: st.helloAt, connectAt: st.connectAt }; }
+  }
+  // Single live client owned by wiring. hasToken is reported; the token itself
+  // NEVER leaves this closure (probe GW1-no-token-leak locks that).
+  var gatewayClient = null;
+  // v189 DM queue audit — two enrollment gaps closed here:
+  //  (1) engineOpenDM: DMs opened BY THE ENGINE (transcript saves via
+  //      sendDmText, "dm me the image" delivery, game secrets) recorded the
+  //      session but nothing started that DM's engine — replies in the DM
+  //      were silently ignored until a restart/rebuild. Now a NEW session
+  //      targetedly builds+starts just its engine (no full rebuild).
+  //  (2) gatewayMessageCreate: a gateway hint for a channel we don't poll
+  //      used to be dropped. If REST validates it as a type-1 DM from a
+  //      human and DM replies are on, enroll it (session + engine) so cold
+  //      inbound DMs are answered. One deduped lookup per unknown channel.
+  var dmDiscoverPending = {};
+  function startDmEngine(dmId) {
+    try {
+      dmId = String(dmId || '');
+      if (!dmId || engines[dmId]) return;
+      var anyRunning = Object.keys(engines).some(function (c) { return engines[c] && engines[c].isRunning && engines[c].isRunning(); });
+      if (!anyRunning) return;   // bot stopped: session recorded; next Start builds it via ensureEngines
+      var e = buildEngine(dmId);
+      if (e) { e.start(); trace('poll', 'DM engine started for ' + dmId + ' — session DM now polled'); }
+    } catch (e2) { traceErr('poll', 'DM engine start failed (' + dmId + '): ' + ((e2 && e2.message) || e2)); }
+  }
+  function engineOpenDM(uid) {
+    return transport.openDM(uid).then(function (dmId) {
+      if (dmId) {
+        var isNew = !dmSessions()[dmId];
+        recordDMSession(dmId, uid, '');
+        if (isNew && cfgGet('dmReplies', true)) startDmEngine(dmId);
+      }
+      return dmId;
+    });
+  }
+  function gatewayMessageCreate(m) {
+    var ch = m && m.channel_id;
+    if (typeof ch !== 'string' || !/^\d{1,20}$/.test(ch)) return;
+    var eng = engines[ch];
+    if (eng) { eng.wakeForMessage(m); return; }
+    if (!cfgGet('dmReplies', true) || dmDiscoverPending[ch]) return;
+    dmDiscoverPending[ch] = true;
+    transport.getChannel(ch).then(function (c) {
+      delete dmDiscoverPending[ch];
+      if (!c || c.type !== 1) return;
+      var au = m.author;
+      if (!au || !au.id || au.bot || String(au.id) === String(cfgGet('botUserId', '') || '')) return;
+      var isNew = !dmSessions()[ch];
+      recordDMSession(ch, String(au.id), String(au.username || ''));
+      if (isNew) { trace('poll', 'cold DM discovered via gateway (' + (au.username || au.id) + ') — session recorded'); startDmEngine(ch); }
+    }, function () { delete dmDiscoverPending[ch]; });
+  }
+  function gateway() {
+    if (!gatewayClient) {
+      gatewayClient = createGatewayClient(null, {
+        trace: function (tag, msg) { trace(tag, msg); },
+        token: function () { return hasToken() ? cfgGet('token', '') : null; },
+        onMessageCreate: gatewayMessageCreate,   // v189: known engine → wake; unknown DM → enroll (was: drop)
+        onInteraction: slashAutoRespond   // v193: defer+run+edit inside the 3s window (was: queue-only, panel-button-only — every slash expired)
+      });
+    }
+    return gatewayClient;
+  }
+  // ---- S2 slash command registration (Adapter B bulk-overwrite) ------------------------
+  // Canonical descriptors for the top-16 verbs. Mirrors scratch/s2-commands.draft.json
+  // (the draft is the human review copy; THIS table is what registers). Option types
+  // follow the API spec (3 STRING, 5 BOOLEAN, 6 USER). No token, no PUT until
+  // slash.register with confirm:true. Dry-run (default) returns the exact PUT path
+  // template + body for review — safe for probes and the panel preview button.
+  // Mod-only verbs (poll, status, timers) carry no default_member_permissions in v1 —
+  // S3 adds member-perm gating at respond time.
+  var SLASH_COMMANDS = [
+    { name: 'wordle', description: 'Guess the 5-letter word, or show board and stats', options: [
+      { name: 'guess', description: 'Your 5-letter guess', type: 3, required: false, min_length: 5, max_length: 5 },
+      { name: 'board', description: 'Show the board instead of guessing', type: 5, required: false },
+      { name: 'stats', description: 'Show wordle stats', type: 5, required: false }] },
+    { name: 'poll', description: 'Post a channel poll, or close the open one', options: [
+      { name: 'question', description: 'Poll question', type: 3, required: false },
+      { name: 'options', description: 'Answers separated by |', type: 3, required: false },
+      { name: 'close', description: 'Close the open poll and tally', type: 5, required: false }] },
+    { name: 'giveaway', description: 'Start, enter, draw or end a giveaway', options: [
+      { name: 'action', description: 'enter, draw, end, status', type: 3, required: false },
+      { name: 'prize', description: 'Prize (when starting)', type: 3, required: false },
+      { name: 'duration', description: 'Duration like 10m 2h 1d (when starting)', type: 3, required: false }] },
+    { name: 'search', description: 'Instant answer plus engine-routed lookup', options: [
+      { name: 'query', description: 'What to look up', type: 3, required: true }] },
+    { name: 'remind', description: 'Remind yourself later', options: [
+      { name: 'when', description: 'When: 10m, 2h, 1d', type: 3, required: true },
+      { name: 'what', description: 'Reminder text', type: 3, required: true }] },
+    { name: 'convert', description: 'Convert data between formats', options: [
+      { name: 'to', description: 'Target format: json csv md text base64 hex upper lower', type: 3, required: true },
+      { name: 'data', description: 'Data to convert', type: 3, required: true }] },
+    { name: 'recall', description: 'Search what Chloe remembers from this channel', options: [
+      { name: 'words', description: 'Words to search memory for', type: 3, required: true }] },
+    { name: 'quote', description: 'Random quote, or manage quotes', options: [
+      { name: 'action', description: 'add, list, or a number', type: 3, required: false },
+      { name: 'text', description: 'Quote text for add', type: 3, required: false }] },
+    { name: 'karma', description: 'Show karma score and board', options: [
+      { name: 'user', description: 'User to look up (omit for yourself)', type: 6, required: false }] },
+    { name: 'ticket', description: 'Open or manage help tickets', options: [
+      { name: 'action', description: 'open, list, show, close', type: 3, required: true },
+      { name: 'subject', description: 'Subject for open, id for show/close', type: 3, required: false }] },
+    { name: 'skills', description: 'Run or search server knowledge skills', options: [
+      { name: 'action', description: 'run, search, info', type: 3, required: false },
+      { name: 'name', description: 'Skill name', type: 3, required: false },
+      { name: 'input', description: 'Input for run, query for search', type: 3, required: false }] },
+    { name: 'image', description: 'Generate an image from words', options: [
+      { name: 'prompt', description: 'What to picture', type: 3, required: true }] },
+    { name: 'status', description: 'Chloe status (mods)', options: [] },
+    { name: 'timers', description: 'When each timer last fired and is next due (mods)', options: [] },
+    { name: 'help', description: 'What Chloe can do here', options: [
+      { name: 'command', description: 'Command to explain', type: 3, required: false }] },
+    { name: 'highlights', description: 'List your saved highlights', options: [
+      { name: 'clear', description: 'Clear them instead of listing', type: 5, required: false }] }
+  ];
+  function slashBody() {
+    return SLASH_COMMANDS.map(function (c) {
+      var o = { name: c.name, description: c.description };
+      if (c.options && c.options.length) o.options = c.options;
+      return o;
+    });
+  }
+  var slashAppId = null;
+  function slashApp() {
+    if (slashAppId) return Promise.resolve(slashAppId);
+    return requestJSON('GET', '/applications/@me', {}).then(function (app) {
+      if (!app || !app.id) throw new Error('no application id in /applications/@me');
+      slashAppId = String(app.id);
+      return slashAppId;
+    });
+  }
+  function slashPutPath(appId, scope, guildId) {
+    if (scope === 'guild') return '/applications/' + appId + '/guilds/' + guildId + '/commands';
+    return '/applications/' + appId + '/commands';
+  }
+  var lastSlashReg = null;
+  function slashRegister(args) {
+    args = args || {};
+    var scope = (args.scope === 'guild') ? 'guild' : 'global';
+    var guildId = String(args.guildId || '').trim();
+    if (!hasToken()) return Promise.resolve({ ok: false, reason: 'no bot token set — set it from the shell menu first (nothing registered)' });
+    if (scope === 'guild' && !/^\d{5,32}$/.test(guildId)) return Promise.resolve({ ok: false, reason: 'guild scope needs a numeric guild id (instant-test path)' });
+    var body = slashBody();
+    var names = body.map(function (c) { return c.name; });
+    if (!args.confirm) {
+      return Promise.resolve({ ok: true, dryRun: true, scope: scope, guildId: scope === 'guild' ? guildId : null,
+        path: slashPutPath('{appId}', scope, scope === 'guild' ? guildId : '{guildId}'),
+        count: body.length, names: names, body: body,
+        note: 'dry run — no PUT sent. Re-run with confirm:true to register.' });
+    }
+    return slashApp().then(function (appId) {
+      var path = slashPutPath(appId, scope, guildId);
+      return requestJSON('PUT', path, { json: true, body: body });
+    }).then(function (r) {
+      var n = (r && Array.isArray(r)) ? r.length : body.length;
+      lastSlashReg = { at: Date.now(), scope: scope, guildId: scope === 'guild' ? guildId : null, count: n };
+      trace('slash', 'registered ' + n + ' commands (' + scope + (scope === 'guild' ? ' ' + guildId : '') + ')');
+      return { ok: true, value: lastSlashReg };
+    }).then(null, function (e) { return { ok: false, reason: 'register failed: ' + ((e && e.message) || e) }; });
+  }
+  function slashState() {
+    return { count: SLASH_COMMANDS.length,
+      commands: SLASH_COMMANDS.map(function (c) { return { name: c.name, description: c.description }; }),
+      hasToken: hasToken(), lastRegister: lastSlashReg };
+  }
+  // ---- S3 slash respond (Adapter B interaction ack/defer + verb run + webhook edit) -----
+  // Defer-first posture: the 3s interaction window never survives brain latency, so
+  // slash.ack sends type 5 immediately and slash.respond runs the EXISTING verb
+  // handler headless, then edits via webhook. Ephemeral per the S2 draft table;
+  // mod-only verbs (poll, status, timers) gate on engine mod list OR Discord
+  // Manage-Guild/Administrator bits. Fail-loud: empty queue, bad shape, and
+  // double-callback all refuse with a named reason, never silently.
+  var SLASH_EPHEMERAL = { remind: true, recall: true, ticket: true, status: true, timers: true, help: true, highlights: true };
+  var SLASH_MOD = { poll: true, status: true, timers: true };
+  var pendingSlash = {};
+  function slashEphemeral(name) { return !!SLASH_EPHEMERAL[String(name || '').toLowerCase()]; }
+  function slashNeedsMod(name) { return !!SLASH_MOD[String(name || '').toLowerCase()]; }
+  function slashMemberIsMod(perms) {
+    if (perms == null) return false;
+    var n = Number(perms);
+    if (!isFinite(n)) return false;
+    return ((n & 8) !== 0) || ((n & 32) !== 0);
+  }
+  function slashOptMap(opts) {
+    var m = {};
+    (opts || []).forEach(function (o) { if (o && o.name != null) m[String(o.name)] = o.value; });
+    return m;
+  }
+  function slashParseInteraction(d) {
+    if (!d || typeof d !== 'object') return { ok: false, reason: 'not an interaction object' };
+    if (d.type !== 2) return { ok: false, reason: 'not an application command (type ' + d.type + ')' };
+    var name = d.data && d.data.name ? String(d.data.name).toLowerCase() : '';
+    var known = null;
+    for (var i = 0; i < SLASH_COMMANDS.length; i++) if (SLASH_COMMANDS[i].name === name) known = SLASH_COMMANDS[i];
+    if (!known) return { ok: false, reason: 'unknown slash command "' + name + '"' };
+    if (!d.id || !/^\d{5,40}$/.test(String(d.id))) return { ok: false, reason: 'interaction has no id' };
+    if (!d.token || !String(d.token).length) return { ok: false, reason: 'interaction has no token' };
+    var channelId = d.channel_id ? String(d.channel_id) : '';
+    if (!/^\d{5,40}$/.test(channelId)) return { ok: false, reason: 'interaction has no channel_id' };
+    var userId = null, memberPerms = null;
+    try { userId = d.member && d.member.user && d.member.user.id ? String(d.member.user.id) : (d.user && d.user.id ? String(d.user.id) : null); } catch (e) {}
+    try { memberPerms = d.member && d.member.permissions != null ? String(d.member.permissions) : null; } catch (e2) {}
+    if (!userId || !/^\d{5,40}$/.test(userId)) return { ok: false, reason: 'interaction has no user id' };
+    var guildId = d.guild_id ? String(d.guild_id) : null;
+    var appId = d.application_id ? String(d.application_id) : null;
+    return { ok: true, value: { interactionId: String(d.id), token: String(d.token), name: name,
+      opts: slashOptMap(d.data && d.data.options), channelId: channelId, guildId: guildId,
+      userId: userId, memberPerms: memberPerms, appId: appId } };
+  }
+  function slashToCommand(p) {
+    var o = p.opts || {}, raw = '';
+    switch (p.name) {
+      case 'wordle': raw = o.guess ? String(o.guess) : (o.board ? 'board' : (o.stats ? 'stats' : '')); break;
+      case 'poll': raw = o.close ? 'close' : ((o.question || '') + (o.options ? ' | ' + String(o.options).split('|').join(' | ') : '')).trim(); break;
+      case 'giveaway':
+        if (o.action && /^(enter|draw|end|status)$/i.test(String(o.action))) raw = String(o.action).toLowerCase();
+        else if (o.prize || o.duration) raw = ((o.duration || '') + ' ' + (o.prize || '')).trim();
+        break;
+      case 'search': raw = String(o.query || ''); break;
+      case 'remind': raw = ((o.when || '') + ' ' + (o.what || '')).trim(); break;
+      case 'convert': raw = ((o.to || '') + ' ' + (o.data || '')).trim(); break;
+      case 'recall': raw = String(o.words || ''); break;
+      case 'quote':
+        if (String(o.action || '').toLowerCase() === 'add' && o.text) raw = 'add "' + String(o.text).slice(0, 280) + '"';
+        else raw = String(o.action || o.text || '');
+        break;
+      case 'karma': raw = o.user ? '<@' + String(o.user) + '>' : ''; break;
+      case 'ticket': raw = ((o.action || '') + ' ' + (o.subject || '')).trim(); break;
+      case 'skills': raw = ((o.action || '') + ' ' + (o.name || '') + ' ' + (o.input || '')).trim(); break;
+      case 'image': raw = String(o.prompt || ''); break;
+      case 'status': case 'timers': raw = ''; break;
+      case 'help': raw = String(o.command || ''); break;
+      case 'highlights': raw = o.clear ? 'clear' : ''; break;
+      default: raw = '';
+    }
+    return { cmd: p.name, rawArgs: String(raw || '').slice(0, 1000),
+      ephemeral: slashEphemeral(p.name), modOnly: slashNeedsMod(p.name) };
+  }
+  // ---- B4 message components (Adapter B type-3 receive-side) ----------------------
+  // Buttons/selects arrive as INTERACTION_CREATE type 3 with d.data.custom_id.
+  // Convention (documented on the Slash card): chloe:<verb>[:<rawArgs>] where verb
+  // is one of the 16 SLASH_COMMANDS. Select values[] ride as fallback args when
+  // the suffix is absent. Same mod gate + ephemeral table + webhook edit as S3;
+  // defer uses type 6 (DEFERRED_UPDATE_MESSAGE) instead of type 5. Fail-loud:
+  // wrong prefix / unknown verb / bad ids all refuse with a named reason.
+  function slashParseComponent(d) {
+    if (!d || typeof d !== 'object') return { ok: false, reason: 'not an interaction object' };
+    if (d.type !== 3) return { ok: false, reason: 'not a message component (type ' + d.type + ')' };
+    var cid = d.data && d.data.custom_id != null ? String(d.data.custom_id) : '';
+    if (!cid) return { ok: false, reason: 'component has no custom_id' };
+    var m = cid.match(/^chloe:([A-Za-z0-9_]{1,24})(?::([\s\S]{1,900}))?$/);
+    if (!m) return { ok: false, reason: 'unknown component "' + cid.slice(0, 40) + '" (expected chloe:<verb>[:args])' };
+    var name = String(m[1]).toLowerCase();
+    var known = null;
+    for (var i = 0; i < SLASH_COMMANDS.length; i++) if (SLASH_COMMANDS[i].name === name) known = SLASH_COMMANDS[i];
+    if (!known) return { ok: false, reason: 'unknown component verb "' + name + '"' };
+    if (!d.id || !/^\d{5,40}$/.test(String(d.id))) return { ok: false, reason: 'interaction has no id' };
+    if (!d.token || !String(d.token).length) return { ok: false, reason: 'interaction has no token' };
+    var channelId = d.channel_id ? String(d.channel_id) : '';
+    if (!/^\d{5,40}$/.test(channelId)) return { ok: false, reason: 'interaction has no channel_id' };
+    var userId = null, memberPerms = null;
+    try { userId = d.member && d.member.user && d.member.user.id ? String(d.member.user.id) : (d.user && d.user.id ? String(d.user.id) : null); } catch (e) {}
+    try { memberPerms = d.member && d.member.permissions != null ? String(d.member.permissions) : null; } catch (e2) {}
+    if (!userId || !/^\d{5,40}$/.test(userId)) return { ok: false, reason: 'interaction has no user id' };
+    var guildId = d.guild_id ? String(d.guild_id) : null;
+    var appId = d.application_id ? String(d.application_id) : null;
+    var messageId = null;
+    try { messageId = d.message && d.message.id ? String(d.message.id) : null; } catch (e3) {}
+    var rawSuffix = m[2] != null ? String(m[2]) : '';
+    var valuesFallback = '';
+    try {
+      var vs = d.data && d.data.values;
+      if (vs && vs.length) valuesFallback = vs.map(function (v) { return String(v); }).join(' ');
+    } catch (e4) {}
+    var ctype = d.data && d.data.component_type != null ? d.data.component_type : null;
+    return { ok: true, value: { interactionId: String(d.id), token: String(d.token), name: name,
+      customId: cid.slice(0, 100), componentType: ctype, channelId: channelId, guildId: guildId,
+      userId: userId, memberPerms: memberPerms, appId: appId, messageId: messageId,
+      rawSuffix: rawSuffix, valuesFallback: valuesFallback } };
+  }
+  function slashComponentToCommand(p) {
+    var raw = (p.rawSuffix || p.valuesFallback || '').trim();
+    return { cmd: p.name, rawArgs: String(raw || '').slice(0, 1000),
+      ephemeral: slashEphemeral(p.name), modOnly: slashNeedsMod(p.name) };
+  }
+  function interactionCallback(id, token, body) {
+    return requestJSON('POST', '/interactions/' + id + '/' + token + '/callback', { json: true, body: body });
+  }
+  function interactionDefer(id, token, ephemeral) {
+    return interactionCallback(id, token, { type: 5, data: { flags: ephemeral ? 64 : 0 } });
+  }
+  function interactionDeferComponent(id, token, ephemeral) {
+    return interactionCallback(id, token, { type: 6, data: { flags: ephemeral ? 64 : 0 } });
+  }
+  function webhookEdit(appId, token, content) {
+    return requestJSON('PATCH', '/webhooks/' + appId + '/' + token + '/messages/@original',
+      { json: true, body: { content: gateContent(content).slice(0, 1900), allowed_mentions: allowedMentions() } });
+  }
+  function slashQueueState() {
+    var g = gateway();
+    var st = g.status();
+    return { len: st.queueLen, cap: st.queueCap, dropped: st.dropped, misses: st.misses,
+      state: st.state, items: g.queuePeek() };
+  }
+  function slashPeekEntry(id) {
+    var items = gateway().queuePeek();
+    if (!items.length) return null;
+    if (id == null) {
+      // oldest is the head of the live queue; peek shows the last 5, so take the
+      // status length into account — simplest: take without removing via queueTake
+      // is destructive, so peek by id only when the caller names it; otherwise
+      // report the newest peek entry as the candidate (ack takes the true oldest).
+      return null;
+    }
+    for (var i = 0; i < items.length; i++) if (String(items[i].id) === String(id)) return items[i];
+    return null;
+  }
+  function slashParseEntry(entry) {
+    var parsed = slashParseInteraction(entry.data);
+    if (parsed.ok) {
+      var p = parsed.value;
+      var c = slashToCommand(p);
+      // mod gate: engine list OR Discord manage bits; отказано — ephemeral refuse
+      var engMod = false;
+      try { var eng = engineFor(p.channelId); engMod = !!(eng && typeof eng.isMod === 'function' && eng.isMod(p.userId)); } catch (e) {}
+      var discMod = slashMemberIsMod(p.memberPerms);
+      if (c.modOnly && !engMod && !discMod) {
+        return { ok: false, reason: 'mods only — "' + p.name + '" needs a mod (engine list or Manage Server)', value: { cmd: p.name, ephemeral: true, modOnly: true } };
+      }
+      return { ok: true, value: { interactionId: p.interactionId, name: p.name, cmd: c.cmd,
+        rawArgs: c.rawArgs, ephemeral: c.ephemeral, modOnly: c.modOnly,
+        channelId: p.channelId, guildId: p.guildId, userId: p.userId,
+        memberMod: engMod || discMod, appId: p.appId, token: p.token } };
+    }
+    // B4: message components ride the same queue/Parse/Ack/Respond path
+    if (entry && entry.data && entry.data.type === 3) {
+      var pc = slashParseComponent(entry.data);
+      if (!pc.ok) return pc;
+      var pp = pc.value;
+      var cc = slashComponentToCommand(pp);
+      var engModC = false;
+      try { var engC = engineFor(pp.channelId); engModC = !!(engC && typeof engC.isMod === 'function' && engC.isMod(pp.userId)); } catch (eC) {}
+      var discModC = slashMemberIsMod(pp.memberPerms);
+      if (cc.modOnly && !engModC && !discModC) {
+        return { ok: false, reason: 'mods only — "' + pp.name + '" needs a mod (engine list or Manage Server)', value: { cmd: pp.name, ephemeral: true, modOnly: true } };
+      }
+      return { ok: true, value: { interactionId: pp.interactionId, name: pp.name, cmd: cc.cmd,
+        rawArgs: cc.rawArgs, ephemeral: cc.ephemeral, modOnly: cc.modOnly,
+        channelId: pp.channelId, guildId: pp.guildId, userId: pp.userId,
+        memberMod: engModC || discModC, appId: pp.appId, token: pp.token,
+        kind: 'component', customId: pp.customId, messageId: pp.messageId } };
+    }
+    return parsed;
+  }
+  // v193: one defer+run+edit core shared by the manual slash.respond dispatch (confirm:true)
+  // and the gateway onInteraction auto-responder. Before v193, slash could only be driven by
+  // hand from the panel (Parse/Ack/Respond buttons) — the 3s interaction window never survives
+  // a human round-trip, so every slash command expired ("the application did not respond").
+  // The gateway hook now runs this immediately on INTERACTION_CREATE; the manual buttons remain
+  // for anything left queued. The queue entry is consumed on completion either way. A mod
+  // refusal is answered ephemerally inside the window instead of expiring silently.
+  function slashRespondEntry(srcEntry) {
+    function done() {
+      try { delete pendingSlash[String(srcEntry.data.id)]; } catch (e) {}
+      try { var gqN = gateway(); if (typeof gqN.queueTake === 'function') gqN.queueTake(String(srcEntry.data.id)); } catch (e2) {}
+    }
+    var prr = slashParseEntry(srcEntry);
+    if (!prr.ok) {
+      var refusal = prr.reason || 'could not run that slash command';
+      if (prr.value && prr.value.modOnly && srcEntry.data && srcEntry.data.id && srcEntry.data.token && hasToken()) {
+        var isCompRef = srcEntry.data.type === 3;
+        return (isCompRef ? interactionDeferComponent : interactionDefer)(srcEntry.data.id, srcEntry.data.token, true).then(function () {
+          var appIdRef = srcEntry.data.application_id ? String(srcEntry.data.application_id) : null;
+          var editRef = appIdRef ? webhookEdit(appIdRef, srcEntry.data.token, refusal)
+            : slashApp().then(function (aidR) { return webhookEdit(aidR, srcEntry.data.token, refusal); });
+          return editRef.then(function () { done(); trace('slash', 'refused (mods only) ' + (prr.value.cmd || '?')); return { ok: false, reason: refusal, value: prr.value }; }, function () { done(); return { ok: false, reason: refusal, value: prr.value }; });
+        }, function () { done(); return { ok: false, reason: refusal, value: prr.value }; });
+      }
+      done();
+      return Promise.resolve({ ok: false, reason: refusal, value: prr.value || null });
+    }
+    var v = prr.value;
+    if (!hasToken()) return Promise.resolve({ ok: false, reason: 'no bot token set \u2014 set it from the shell menu first (nothing sent)' });
+    var isCompResp = !!(v && v.kind === 'component') || (srcEntry.data && srcEntry.data.type === 3);
+    var pend = pendingSlash[String(srcEntry.data.id)];
+    var needAck = !pend;
+    var ackStep = needAck ? (isCompResp ? interactionDeferComponent(srcEntry.data.id, srcEntry.data.token, v.ephemeral) : interactionDefer(srcEntry.data.id, srcEntry.data.token, v.ephemeral)) : Promise.resolve(null);
+    return ackStep.then(function () {
+      if (needAck) pendingSlash[String(srcEntry.data.id)] = { at: Date.now(), data: srcEntry.data, ephemeral: v.ephemeral, name: v.name };
+      var eng = engineFor(v.channelId);
+      if (!eng) { done(); return { ok: false, reason: 'no engine for channel ' + v.channelId + ' (add the channel + Start first)' }; }
+      if (typeof eng.execCommand !== 'function') { done(); return { ok: false, reason: 'verb runner needs a current engine (Stop + Start the bot to load it)' }; }
+      var cobj = { cmd: v.cmd, rawArgs: v.rawArgs, authorName: '' };
+      return Promise.resolve(eng.execCommand(v.userId, cobj)).then(function (res) {
+        var ack = res && res.ack ? String(res.ack) : '(no output)';
+        var appId = srcEntry.data.application_id ? String(srcEntry.data.application_id) : null;
+        var editP = appId ? webhookEdit(appId, srcEntry.data.token, ack)
+          : slashApp().then(function (aid2) { return webhookEdit(aid2, srcEntry.data.token, ack); });
+        return editP.then(function () {
+          done();
+          trace('slash', 'responded to ' + v.cmd + ' (' + ack.length + ' chars' + (v.ephemeral ? ', ephemeral' : '') + ')');
+          return { ok: true, value: { id: v.interactionId, cmd: v.cmd, chars: ack.length, ephemeral: v.ephemeral } };
+        }, function (eW) { done(); return { ok: false, reason: 'webhook edit failed: ' + ((eW && eW.message) || eW) }; });
+      }, function (eX) { done(); return { ok: false, reason: 'verb run failed: ' + ((eX && eX.message) || eX) }; });
+    }, function (eD) { done(); return { ok: false, reason: 'defer failed: ' + ((eD && eD.message) || eD) }; });
+  }
+  function slashAutoRespond(d) {
+    // gateway hook: fire-and-forget inside the 3s window; failures trace, never throw into the socket reader
+    try {
+      if (!d || !d.id) return;
+      if (!hasToken()) { trace('slash', 'interaction received but no token set \u2014 cannot ack (slash needs the bot token)'); return; }
+      slashRespondEntry({ data: d }).then(function (res) {
+        if (res && !res.ok) trace('slash', 'auto-respond refused/failed: ' + (res.reason || '?'));
+      }, function (e) { trace('slash', 'auto-respond failed: ' + ((e && e.message) || e)); });
+    } catch (e) { try { trace('slash', 'auto-respond threw: ' + ((e && e.message) || e)); } catch (e2) {} }
+  }
+  try { globalThis.__chloeSlash = { respondEntry: slashRespondEntry, autoRespond: slashAutoRespond }; } catch (e) {}
   // ---- output gates (mod-toggleable) ---------------------------------------------------
   // What Chloe is allowed to put in an outgoing message. PINGS use Discord's own input-sanitation
   // (the allowed_mentions object — the platform itself decides what resolves to a real ping);
@@ -358,6 +983,30 @@ function __chloeWire(Shell) {
     if (!gate('links', false)) t = t.replace(/https?:\/\/\S+/gi, '');        // URLs (also kills auto-embeds)
     return t.replace(/[ \t]{2,}/g, ' ').replace(/ +([,.!?])/g, '$1').trim(); // tidy, preserve newlines
   }
+  // v187: the sendable body of a text post, or null when gating emptied it
+  // (a URL-only reply with the Links gate off, an emoji-only reply with the
+  // emoji gate off…). Discord answers an empty content with 50035 Invalid
+  // Form Body; the send sites refuse locally with a plain reason instead.
+  function gatedBody(text) { var t = gateContent(text).slice(0, 1900); return t || null; }
+  // v188: Discord refuses a native reply whose message_reference points at a
+  // SYSTEM message — HTTP 400 code=50035, fields message_reference: "Cannot
+  // reply to a system message". fail_if_not_exists:false does NOT save this
+  // (it only forgives deleted targets), so sendMessage detects exactly this
+  // refusal and retries once plainly. Structured errors tree first; the
+  // error TEXT (errBrief output) as fallback. Pure — probes pin it.
+  function isSystemReplyRefusal(err) {
+    try {
+      var body = err && err.body, hits = [];
+      (function walk(node, path) {
+        if (!node || typeof node !== 'object') return;
+        if (Array.isArray(node._errors)) { node._errors.forEach(function (er) { if (er && er.message) hits.push((path || '') + ': ' + String(er.message)); }); return; }
+        Object.keys(node).forEach(function (k) { if (k !== '_errors') walk(node[k], path ? path + '.' + k : k); });
+      })((body && body.errors) || null, '');
+      if (hits.some(function (h) { return /^message_reference(:|\.)/.test(h) && /system message/i.test(h); })) return true;
+    } catch (e) {}
+    return /Cannot reply to a system message/i.test(String((err && err.message) || err || ''));
+  }
+  try { globalThis.__chloeSend = { errBrief: errBrief, gatedBody: gatedBody, errFieldNotes: errFieldNotes, isSystemReplyRefusal: isSystemReplyRefusal }; } catch (e) {}
 
   // ---- translation client (DESIGN-translate.md) ----------------------------------------------
   // Free/unofficial endpoint. NO key. CARDINAL RULE: failure is a NON-EVENT \u2014 on any error/timeout/
@@ -674,6 +1323,436 @@ function __chloeWire(Shell) {
       } catch (e) { clearTimeout(fto); console.error('[wire:fetch] threw', e); fdone({ ok: false, reason: String((e && e.message) || e) }); }
     });
   }
+  // ---- link lookup (rotate-45: YouTube / Wikipedia / Fandom / perchance / web) ----
+  // linkLookup(url, {service?, focus?}) -> Promise<{ok:true, service, url, fields} | {ok:false, reason}>.
+  // ALWAYS resolves, never rejects (same fail-open contract as search/fetch/almanac): a failed
+  // lookup is a non-event for the reply path. The transport ROUTES by host to a metadata
+  // extractor per service and returns STRUCTURED fields; the engine owns brief formatting
+  // (title+description by default; duration/views/dates only on request) and the cache.
+  // Parsers are PURE (headless-testable). Fetches are anonymous GETs from the operator browser
+  // (MediaWiki/oEmbed/OG meta only — no page bodies beyond the fandom extract, no comments).
+  function decodeHtmlEntities(s) {
+    return String(s == null ? '' : s)
+      .replace(/&#x([0-9a-f]+);/gi, function (_, h) { try { return String.fromCharCode(parseInt(h, 16)); } catch (e) { return ''; } })
+      .replace(/&#(\d+);/g, function (_, n) { try { return String.fromCharCode(parseInt(n, 10)); } catch (e) { return ''; } })
+      .replace(/&quot;/gi, '"').replace(/&apos;|&#0*39;/gi, "'").replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+      .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&');
+  }
+  function cleanMetaText(s, cap) {
+    var t = decodeHtmlEntities(s == null ? '' : s).replace(/\s+/g, ' ').trim();
+    return t.slice(0, cap || 4000);
+  }
+  // metaContent(html, key): content attribute of the first <meta> whose property/name/itemprop = key
+  // (either attribute order, single or double quotes). PURE.
+  function metaContent(html, key) {
+    var s = String(html == null ? '' : html).slice(0, 400000);
+    var tags = s.match(/<meta\b[^>]*>/gi) || [];
+    for (var i = 0; i < tags.length; i++) {
+      var tag = tags[i];
+      var km = tag.match(/(?:property|name|itemprop)\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      if (!km || String(km[1] || km[2] || '').toLowerCase() !== key) continue;
+      var cm = tag.match(/content\s*=\s*"([^"]*)"/i) || tag.match(/content\s*=\s*'([^']*)'/i);
+      if (cm) return decodeHtmlEntities(cm[1] || '');
+    }
+    return '';
+  }
+  function pageTitleText(html) {
+    var m = String(html == null ? '' : html).match(/<title[^>]*>([^<]*)<\/title\s*>/i);
+    return m ? cleanMetaText(m[1], 300) : '';
+  }
+  // firstImgAlt(html): alt text of the first <img> with a substantive alt (generic-scrape fallback). PURE.
+  function firstImgAlt(html) {
+    var m = String(html == null ? '' : html).slice(0, 400000).match(/<img\b[^>]*\balt\s*=\s*"([^"]+)"/i);
+    if (!m) return '';
+    var cand = cleanMetaText(m[1], 500);
+    return cand.length >= 8 ? cand : '';
+  }
+  // parseOgMeta(html) -> generic/perchance fields from OG/twitter meta. PURE.
+  // v173: + author (meta author/article:author/twitter:creator), published time
+  // (article:published_time), keywords -> tags, og:image dimensions. Perchance pages
+  // carry their $meta title/description/image in these tags, so generators read the same.
+  function parseOgMeta(html) {
+    var title = cleanMetaText(metaContent(html, 'og:title') || metaContent(html, 'twitter:title'), 300) || pageTitleText(html);
+    var desc = cleanMetaText(metaContent(html, 'og:description') || metaContent(html, 'twitter:description') || metaContent(html, 'description'), 6000);
+    var imgAlt = cleanMetaText(metaContent(html, 'og:image:alt') || metaContent(html, 'twitter:image:alt'), 500) || firstImgAlt(html);
+    var author = cleanMetaText(metaContent(html, 'author') || metaContent(html, 'article:author') || metaContent(html, 'twitter:creator') || metaContent(html, 'creator'), 160) || null;
+    var pub = cleanMetaText(metaContent(html, 'article:published_time') || metaContent(html, 'datePublished') || metaContent(html, 'publishDate'), 40) || null;
+    var kw = metaContent(html, 'keywords');
+    var tags = kw ? kw.split(',').map(function (t) { return cleanMetaText(t, 40); }).filter(Boolean).slice(0, 10) : [];
+    var iw = parseInt(cleanMetaText(metaContent(html, 'og:image:width'), 20), 10);
+    var ih = parseInt(cleanMetaText(metaContent(html, 'og:image:height'), 20), 10);
+    return {
+      title: title || null, creator: null, author: author, description: desc || null, extractText: null,
+      durationSec: null, durationText: null, viewCount: null, uploadDate: null, publishedAt: pub, tags: tags,
+      thumbnail: cleanMetaText(metaContent(html, 'og:image') || metaContent(html, 'twitter:image'), 500) || null,
+      imageAlt: imgAlt || null,
+      imageWidth: (isFinite(iw) && iw > 0) ? iw : null, imageHeight: (isFinite(ih) && ih > 0) ? ih : null,
+      siteName: cleanMetaText(metaContent(html, 'og:site_name'), 120) || null,
+      pageType: cleanMetaText(metaContent(html, 'og:type'), 60) || cleanMetaText(metaContent(html, 'twitter:card'), 60) || null, videoId: null
+    };
+  }
+  // isoDurToSec('PT1H2M3S') -> 3723; plain digits pass through; junk -> null. PURE.
+  function isoDurToSec(s) {
+    var t = String(s == null ? '' : s).trim();
+    if (!t) return null;
+    if (/^\d+$/.test(t)) return parseInt(t, 10);
+    var m = t.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i);
+    if (!m) return null;
+    var sec = (parseInt(m[1] || '0', 10) * 3600) + (parseInt(m[2] || '0', 10) * 60) + Math.floor(parseFloat(m[3] || '0'));
+    return sec > 0 ? sec : null;
+  }
+  function fmtDurSeconds(sec) {
+    if (sec == null || !isFinite(sec) || sec < 0) return null;
+    sec = Math.round(sec);
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s2 = sec % 60;
+    var ss = (s2 < 10 ? '0' : '') + s2;
+    return h > 0 ? (h + ':' + (m < 10 ? '0' : '') + m + ':' + ss) : (m + ':' + ss);
+  }
+  // youtubeIdFromUrl(url) -> 11-char-ish id or null (watch?v=, youtu.be/, /shorts/, /embed/, /live/, music). PURE.
+  function youtubeIdFromUrl(url) {
+    var u = String(url == null ? '' : url);
+    var m = u.match(/[?&]v=([A-Za-z0-9_-]{6,20})/) || u.match(/youtu\.be\/([A-Za-z0-9_-]{6,20})/i)
+      || u.match(/\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{6,20})/i);
+    return m ? m[1] : null;
+  }
+  function jsonStringField(chunk, key) {
+    var m = String(chunk || '').match(new RegExp('"' + key + '"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"'));
+    if (!m) return '';
+    try { return JSON.parse('"' + m[1] + '"'); } catch (e) { return m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\'); }
+  }
+  function jsonNumberField(chunk, key) {
+    var m = String(chunk || '').match(new RegExp('"' + key + '"\\s*:\\s*"?([0-9]+)"?'));
+    return m ? m[1] : '';
+  }
+  // parseYouTubeMeta(html, oembed) -> fields. oembed = parsed JSON object or null. PURE.
+  // Title/description lines come from OG meta (stable); duration/views/date/tags are anchored
+  // in the videoDetails/microformat JSON chunks so related-video numbers never leak in.
+  function parseYouTubeMeta(html, oembed) {
+    html = String(html == null ? '' : html);
+    var oe = (oembed && typeof oembed === 'object') ? oembed : {};
+    var vi = html.indexOf('"videoDetails":');
+    var chunk = vi >= 0 ? html.slice(vi, vi + 24000) : '';
+    var mi = html.indexOf('playerMicroformatRenderer');
+    var mchunk = mi >= 0 ? html.slice(Math.max(0, mi - 200), mi + 24000) : '';
+    var desc = '';
+    [metaContent(html, 'og:description'), metaContent(html, 'description'), jsonStringField(chunk, 'shortDescription')].forEach(function (cand) {
+      var c = cleanMetaText(cand, 6000);
+      if (c.length > desc.length) desc = c;
+    });
+    var dur = isoDurToSec(metaContent(html, 'duration') || metaContent(html, 'og:video:duration'))
+      || (function () { var n = jsonNumberField(chunk, 'lengthSeconds'); return n ? parseInt(n, 10) : null; })();
+    var views = jsonNumberField(chunk, 'viewCount') || jsonNumberField(mchunk, 'viewCount');
+    var up = cleanMetaText(metaContent(html, 'uploadDate') || metaContent(html, 'datePublished') || metaContent(html, 'publishDate'), 40)
+      || cleanMetaText(jsonStringField(mchunk, 'publishDate') || jsonStringField(html.slice(0, 120000), 'uploadDate'), 40);
+    var kw = metaContent(html, 'keywords');
+    var tags = kw ? kw.split(',').map(function (t) { return cleanMetaText(t, 40); }).filter(Boolean).slice(0, 10) : [];
+    var creator = cleanMetaText(oe.author_name, 160)
+      || cleanMetaText(jsonStringField(chunk, 'author'), 160)
+      || cleanMetaText(jsonStringField(mchunk, 'ownerChannelName'), 160);
+    return {
+      title: (cleanMetaText(metaContent(html, 'og:title') || metaContent(html, 'twitter:title') || oe.title || jsonStringField(chunk, 'title'), 300) || '').replace(/\s*-\s*YouTube$/, '') || null,
+      creator: creator || null,
+      description: desc || null, extractText: null,
+      durationSec: (dur != null && isFinite(dur)) ? dur : null,
+      durationText: fmtDurSeconds(dur),
+      viewCount: views || null,
+      uploadDate: up ? up.slice(0, 10) : null,
+      publishedAt: up ? up.slice(0, 10) : null,   // v173: uniform date field across services
+      tags: tags,
+      thumbnail: cleanMetaText(metaContent(html, 'og:image') || oe.thumbnail_url, 500) || null,
+      imageAlt: cleanMetaText(metaContent(html, 'og:image:alt') || metaContent(html, 'twitter:image:alt'), 500) || null,
+      siteName: 'YouTube', pageType: 'video', videoId: null
+    };
+  }
+  // ---- YouTube captions (v163; rotated from youtube-transcript-api + YouTubeTLDR, both MIT) ----
+  // The watch page Chloe already fetches carries captions.playerCaptionsTracklistRenderer.
+  // Track preference merges both sources: requested language -> manual -> punctuated ASR -> ASR.
+  function capJsonStr(raw) { try { return JSON.parse('"' + raw + '"'); } catch (e) { return String(raw || '').replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\'); } }
+  // parseCaptionTracks(html) -> {tracks:[{baseUrl,languageCode,name,kind,generated,punctuated,isTranslatable}], translationLanguages:[{language,languageCode}]}. PURE.
+  function parseCaptionTracks(html) {
+    var s = String(html == null ? '' : html);
+    var out = { tracks: [], translationLanguages: [] };
+    var i = s.indexOf('"captionTracks"');
+    if (i < 0) return out;
+    var seg = s.slice(i, i + 160000);
+    var ti = seg.indexOf('"translationLanguages"');
+    var tseg = ti > 0 ? seg.slice(0, ti) : seg;
+    var parts = tseg.split('{"baseUrl"');
+    for (var k = 1; k < parts.length; k++) {
+      var chunk = parts[k];
+      var bm = chunk.match(/^:\s*"((?:[^"\\]|\\.)*)"/);
+      if (!bm) continue;
+      var baseUrl = capJsonStr(bm[1]);
+      if (!baseUrl) continue;
+      var lc = (chunk.match(/"languageCode"\s*:\s*"([^"]+)"/) || [])[1] || '';
+      var kindM = chunk.match(/"kind"\s*:\s*"([^"]+)"/);
+      var nm = chunk.match(/"name"\s*:\s*\{"runs"\s*:\s*\[\s*\{"text"\s*:\s*"((?:[^"\\]|\\.)*)"/) || chunk.match(/"simpleText"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+      out.tracks.push({ baseUrl: baseUrl, languageCode: lc, name: nm ? capJsonStr(nm[1]) : lc, kind: kindM ? kindM[1] : '', generated: !!(kindM && kindM[1] === 'asr'), punctuated: /variant=punctuated/.test(baseUrl), isTranslatable: /"isTranslatable"\s*:\s*true/.test(chunk) });
+    }
+    if (ti > 0) {
+      var lseg = seg.slice(ti, ti + 60000), re = /"languageName"\s*:\s*\{"runs"\s*:\s*\[\s*\{"text"\s*:\s*"((?:[^"\\]|\\.)*)"[^}]*\}\s*\]\s*\}\s*,\s*"languageCode"\s*:\s*"([^"]+)"/g, lm;
+      while ((lm = re.exec(lseg)) && out.translationLanguages.length < 60) out.translationLanguages.push({ language: capJsonStr(lm[1]), languageCode: lm[2] });
+    }
+    return out;
+  }
+  // tracksFromPlayerJson(j): structured Innertube player response -> same shape as parseCaptionTracks. PURE.
+  function tracksFromPlayerJson(j) {
+    var out = { tracks: [], translationLanguages: [] };
+    try {
+      var caps = j && j.captions && j.captions.playerCaptionsTracklistRenderer;
+      ((caps && caps.captionTracks) || []).forEach(function (t) { if (t && t.baseUrl) out.tracks.push({ baseUrl: t.baseUrl, languageCode: t.languageCode || '', name: (t.name && t.name.runs && t.name.runs[0] && t.name.runs[0].text) || t.languageCode || '', kind: t.kind || '', generated: t.kind === 'asr', punctuated: /variant=punctuated/.test(t.baseUrl), isTranslatable: !!t.isTranslatable }); });
+      ((caps && caps.translationLanguages) || []).forEach(function (t) { if (t && t.languageCode) out.translationLanguages.push({ language: (t.languageName && t.languageName.runs && t.languageName.runs[0] && t.languageName.runs[0].text) || t.languageCode, languageCode: t.languageCode }); });
+    } catch (e) {}
+    return out;
+  }
+  // selectCaptionTrack(tracks, langs): best track for the language preference list. PURE.
+  function selectCaptionTrack(tracks, langs) {
+    var list = (tracks || []).filter(function (t) { return t && t.baseUrl; });
+    if (!list.length) return null;
+    function rank(t) { return !t.generated ? 0 : (t.punctuated ? 1 : 2); }
+    function byRank(a, b) { return rank(a) - rank(b); }
+    var prefs = (langs && langs.length) ? langs : ['en'];
+    for (var i = 0; i < prefs.length; i++) {
+      var lang = String(prefs[i] || '').toLowerCase();
+      var exact = list.filter(function (t) { return String(t.languageCode || '').toLowerCase() === lang; }).sort(byRank);
+      if (exact.length) return exact[0];
+      var base = list.filter(function (t) { return String(t.languageCode || '').toLowerCase().split('-')[0] === lang.split('-')[0]; }).sort(byRank);
+      if (base.length) return base[0];
+    }
+    return list.slice().sort(byRank)[0];
+  }
+  // ASR tracks are rolling windows — each snippet repeats the tail of the previous one. Strip the overlap.
+  function dedupeCaptionSnippets(list) {
+    var out = [];
+    (list || []).forEach(function (sn) {
+      var text = String((sn && sn.text) || '').replace(/\s+/g, ' ').trim();
+      if (!text) return;
+      var prev = out.length ? out[out.length - 1] : null;
+      if (prev) {
+        if (text === prev.text) return;
+        if (text.length > prev.text.length && text.indexOf(prev.text) === 0) { text = text.slice(prev.text.length).replace(/^\s+/, ''); if (!text) return; }   // json3 window repeated + extended
+        else {
+        var pw = prev.text.split(' '), cw = text.split(' '), maxK = Math.min(pw.length, cw.length) - 1, cut = 0;
+        for (var k = maxK; k >= 3; k--) { if (cw.slice(0, k).join(' ') === pw.slice(-k).join(' ')) { cut = k; break; } }
+        if (cut) text = cw.slice(cut).join(' ');
+        if (!text) return;
+        }
+      }
+      out.push({ start: sn.start || 0, dur: sn.dur || 0, text: text });
+    });
+    return out;
+  }
+  // parseJson3Captions(j): timedtext json3 ({events:[{tStartMs,dDurationMs,segs:[{utf8}]}]}) -> snippets. PURE.
+  function parseJson3Captions(j) {
+    var out = [];
+    ((j && j.events) || []).forEach(function (ev) {
+      if (!ev || !ev.segs) return;
+      var text = ev.segs.map(function (sg) { return (sg && sg.utf8) || ''; }).join('').replace(/\s+/g, ' ').trim();
+      if (text) out.push({ start: (ev.tStartMs || 0) / 1000, dur: (ev.dDurationMs || 0) / 1000, text: text });
+    });
+    return dedupeCaptionSnippets(out);
+  }
+  // parseSrv3Captions(xml): timedtext SRV3 XML -> snippets. PURE.
+  function parseSrv3Captions(xml) {
+    var out = [], re = /<text start="([\d.]+)"(?: dur="([\d.]+)")?[^>]*>([\s\S]*?)<\/text>/g, m, s = String(xml || '');
+    while ((m = re.exec(s))) {
+      var text = decodeHtmlEntities(m[3]).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+      if (text) out.push({ start: parseFloat(m[1]) || 0, dur: parseFloat(m[2] || 0) || 0, text: text });
+    }
+    return dedupeCaptionSnippets(out);
+  }
+  function gmPostJson(url, obj, ms) {
+    return new Promise(function (resolve) {
+      var done = settleOnce(resolve), to = setTimeout(function () { done(null); }, ms || 12000);
+      try {
+        GM_xmlhttpRequest({ method: 'POST', url: url, headers: { 'User-Agent': UA, 'Content-Type': 'application/json' }, anonymous: true, data: JSON.stringify(obj),
+          onload: function (r) { clearTimeout(to); try { if (r.status < 200 || r.status >= 300) return done(null); done(JSON.parse(r.responseText)); } catch (e) { done(null); } },
+          onerror: function () { clearTimeout(to); done(null); }, ontimeout: function () { clearTimeout(to); done(null); } });
+      } catch (e) { clearTimeout(to); done(null); }
+    });
+  }
+  function captionResult(id, track, tlang, capLangs, transLangs, snippets) {
+    log('[wire:captions] ' + id + ' transcript ' + track.languageCode + (track.generated ? ' (auto)' : '') + (tlang ? ' -> ' + tlang : '') + ', ' + snippets.length + ' snippets');
+    return { ok: true, videoId: id, language: track.name || track.languageCode, languageCode: tlang || track.languageCode, sourceLanguageCode: track.languageCode, isGenerated: !!track.generated, translatedTo: tlang || null, captionLangs: capLangs, translationLanguages: transLangs.map(function (t) { return t.languageCode; }), snippets: snippets };
+  }
+  // fetchYouTubeTranscript(ref, {lang, languages}) -> Promise<{ok, snippets:[{start,dur,text}], ...} | {ok:false, reason}>. Never rejects.
+  function fetchYouTubeTranscript(ref, opts) {
+    opts = opts || {};
+    var id = youtubeIdFromUrl(String(ref || '')) || String(ref || '').trim();
+    if (!/^[A-Za-z0-9_-]{6,20}$/.test(id)) return Promise.resolve({ ok: false, reason: 'could not find a video id in that YouTube link' });
+    var canon = 'https://www.youtube.com/watch?v=' + id;
+    var langs = (opts.languages && opts.languages.length) ? opts.languages.map(String) : [String(opts.lang || 'en')];
+    function noTracks(why) { log('[wire:captions] ' + id + ' unavailable (' + why + ')'); return { ok: false, reason: why }; }
+    return almanacGet(canon, 12000).then(function (page) {
+      var html = (page && page.ok) ? String(page.text || '') : '';
+      if (!html) return noTracks('YouTube page did not answer');
+      var parsed = parseCaptionTracks(html);
+      var tracks = parsed.tracks, transLangs = parsed.translationLanguages;
+      function afterTracks() {
+        if (!tracks.length) return noTracks('no captions found for this video');
+        var track = selectCaptionTrack(tracks, langs);
+        if (!track) return noTracks('no captions found for this video');
+        var wantLang = String(opts.lang || langs[0] || '').toLowerCase(), tlang = '';
+        if (wantLang && String(track.languageCode || '').toLowerCase() !== wantLang && track.isTranslatable && transLangs.some(function (t) { return t.languageCode === wantLang; })) tlang = wantLang;   // yta translate(): &tlang=
+        if (track.baseUrl.indexOf('&exp=xpe') >= 0) return noTracks('captions for this video need a PO token right now (YouTube blocked the caption request)');
+        var capLangs = tracks.map(function (t) { return { code: t.languageCode, generated: !!t.generated }; });
+        var base = track.baseUrl + (tlang ? '&tlang=' + encodeURIComponent(tlang) : '');
+        var jsonUrl = base + (base.indexOf('fmt=') >= 0 ? '' : '&fmt=json3');   // YouTubeTLDR path: json3 events parse without an XML parser
+        return almanacGet(jsonUrl, 12000).then(function (r) {
+          var snippets = null;
+          if (r && r.ok) { try { snippets = parseJson3Captions(JSON.parse(r.text)); } catch (e) { snippets = null; } }
+          if (snippets && snippets.length) return captionResult(id, track, tlang, capLangs, transLangs, snippets);
+          return almanacGet(base, 12000).then(function (r2) {
+            var sn2 = (r2 && r2.ok) ? parseSrv3Captions(r2.text) : [];
+            if (sn2.length) return captionResult(id, track, tlang, capLangs, transLangs, sn2);
+            return noTracks('caption track did not answer (YouTube may have blocked it)');
+          });
+        });
+      }
+      if (tracks.length) return afterTracks();
+      // Fallback when the watch page carries no inline tracks: Innertube player (ANDROID client), the youtube-transcript-api path.
+      var km = html.match(/"INNERTUBE_API_KEY"\s*:\s*"([A-Za-z0-9_-]+)"/);
+      if (!km) return afterTracks();
+      return gmPostJson('https://www.youtube.com/youtubei/v1/player?key=' + km[1], { context: { client: { clientName: 'ANDROID', clientVersion: '20.10.38' } }, videoId: id }, 8000).then(function (j) {
+        var pj = tracksFromPlayerJson(j);
+        tracks = pj.tracks; transLangs = pj.translationLanguages;
+        return afterTracks();
+      }, function () { return afterTracks(); });
+    }, function () { return { ok: false, reason: 'YouTube page did not answer' }; });
+  }
+  // linkServiceOf(url) -> 'youtube'|'wikipedia'|'fandom'|'perchance'|'web' (host route). PURE.
+  function linkServiceOf(url) {
+    var host = '';
+    try { host = String(String(url).match(/^https?:\/\/([^\/:?#]+)/i)[1]).toLowerCase(); } catch (e) { return 'web'; }
+    if (host === 'youtu.be' || host === 'youtube.com' || /\.youtube\.com$/.test(host) || /\.youtube-nocookie\.com$/.test(host)) return 'youtube';
+    if (host === 'wikipedia.org' || /\.wikipedia\.org$/.test(host)) return 'wikipedia';
+    if (/\.fandom\.com$/.test(host)) return 'fandom';
+    if (host === 'perchance.org' || host === 'www.perchance.org') return 'perchance';
+    return 'web';
+  }
+  function linkFields(base) {
+    var f = { title: null, creator: null, author: null, description: null, extractText: null, durationSec: null, durationText: null, viewCount: null, uploadDate: null, publishedAt: null, tags: [], thumbnail: null, imageAlt: null, imageWidth: null, imageHeight: null, siteName: null, pageType: null, videoId: null };   // v173: +author/publishedAt/image size
+    if (base) for (var k in f) if (Object.prototype.hasOwnProperty.call(base, k) && base[k] != null && base[k] !== '') f[k] = base[k];
+    return f;
+  }
+  function linkOgScrape(u, service) {
+    return almanacGet(u, 12000).then(function (r) {
+      if (!r.ok) { log('[wire:lookup] ' + service + ' page fetch failed'); return { ok: false, reason: service + ' page did not answer' }; }
+      var f = linkFields(parseOgMeta(String(r.text || '').slice(0, 400000)));
+      if (!f.title && !f.description) { log('[wire:lookup] ' + service + ' no title/description meta'); return { ok: false, reason: 'no readable title/description on that page' }; }
+      log('[wire:lookup] ' + service + ' ok "' + String(f.title || '').slice(0, 60) + '"');
+      return { ok: true, service: service, url: u, fields: f };
+    });
+  }
+  function linkLookup(url, opts) {
+    opts = opts || {};
+    var u = String(url == null ? '' : url).trim().slice(0, 600);
+    if (!/^https?:\/\//i.test(u)) return Promise.resolve({ ok: false, reason: 'not a link (needs http/https)' });
+    var service = String(opts.service || '').toLowerCase().trim();
+    if (['youtube', 'wikipedia', 'fandom', 'perchance', 'web'].indexOf(service) < 0) service = linkServiceOf(u);
+    try {
+      if (service === 'youtube') {
+        var id = youtubeIdFromUrl(u);
+        if (!id) return Promise.resolve({ ok: false, reason: 'could not find a video id in that YouTube link' });
+        var canon = 'https://www.youtube.com/watch?v=' + id;
+        var oeUrl = 'https://www.youtube.com/oembed?url=' + encodeURIComponent(canon) + '&format=json';
+        return Promise.all([
+          almanacGet(oeUrl, 8000).then(function (r) { if (!r.ok) return null; try { return JSON.parse(r.text); } catch (e) { return null; } }),
+          almanacGet(canon, 10000)   // v171: bounded under the engine's 20s lookup race (was 12s = the race itself)
+        ]).then(function (parts) {
+          var oe = parts[0], page = parts[1] || {};
+          var f = linkFields(parseYouTubeMeta(page.ok ? page.text : '', oe));
+          f.videoId = id;
+          if (!f.title && !f.description) { log('[wire:lookup] youtube ' + id + ' no metadata (private/removed?)'); return { ok: false, reason: 'YouTube metadata unavailable (private, removed, or YouTube did not answer)' }; }
+          log('[wire:lookup] youtube ok ' + id + ' "' + String(f.title || '').slice(0, 60) + '"');
+          return { ok: true, service: 'youtube', url: canon, fields: f };
+        }, function () { return { ok: false, reason: 'YouTube lookup failed' }; });
+      }
+      if (service === 'wikipedia') {
+        var wm = u.match(/\/wiki\/([^?#]+)/);
+        if (!wm) return Promise.resolve({ ok: false, reason: 'could not find the article title in that Wikipedia link' });
+        var wtitle = decodeURIComponent(wm[1]).replace(/_/g, ' ');
+        return almanacJson('https://en.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(wtitle.replace(/ /g, '_'))).then(function (d) {
+          if (!d || (!d.extract && !d.title)) { log('[wire:lookup] wikipedia no summary for "' + wtitle.slice(0, 60) + '"'); return { ok: false, reason: 'no Wikipedia summary for that article' }; }
+          var ext = cleanMetaText(d.extract, 6000);
+          var f = linkFields({
+            title: cleanMetaText(d.title, 300) || null,
+            description: cleanMetaText(d.description, 600) || null,
+            extractText: ext || null,
+            thumbnail: (d.thumbnail && d.thumbnail.source) || null,
+            siteName: 'Wikipedia', pageType: 'article'
+          });
+          log('[wire:lookup] wikipedia ok "' + String(f.title || '').slice(0, 60) + '"');
+          return { ok: true, service: 'wikipedia', url: (d.content_urls && d.content_urls.desktop && d.content_urls.desktop.page) || u, fields: f };
+        });
+      }
+      if (service === 'fandom') {
+        var hm = u.match(/^https?:\/\/([^\/]+)/i), fm = u.match(/\/wiki\/([^?#]+)/);
+        if (!hm || !fm) return linkOgScrape(u, 'fandom');
+        var ftitle = decodeURIComponent(fm[1]).replace(/_/g, ' ');
+        var api = 'https://' + hm[1] + '/api.php?action=query&prop=extracts|info&explaintext=1&exintro=1&redirects=1&titles=' + encodeURIComponent(ftitle) + '&format=json&formatversion=2&origin=*';
+        return almanacJson(api).then(function (j) {
+          var pg = j && j.query && j.query.pages && j.query.pages[0];
+          var ext = pg ? cleanMetaText(pg.extract, 6000) : '';
+          if (!ext) return linkOgScrape(u, 'fandom');
+          var f = linkFields({
+            title: cleanMetaText(pg.title, 300) || null, extractText: ext,
+            thumbnail: (pg.thumbnail && pg.thumbnail.source) || null,
+            siteName: hm[1], pageType: 'wiki article', description: cleanMetaText(pg.description, 600) || null
+          });
+          log('[wire:lookup] fandom ok "' + String(f.title || '').slice(0, 60) + '"');
+          return { ok: true, service: 'fandom', url: pg.canonicalurl || u, fields: f };
+        }, function () { return linkOgScrape(u, 'fandom'); });
+      }
+      return linkOgScrape(u, service);   // perchance + generic web: OG/twitter meta only
+    } catch (e) { return Promise.resolve({ ok: false, reason: 'lookup failed (' + String((e && e.message) || e).slice(0, 80) + ')' }); }
+  }
+  // fetchLinkImage(url) -> Promise<dataUrl string | null>. Fetches the thumbnail (or article
+  // hero image) bytes via GM (anonymous, https only, 2MB cap, mime header-or-sniff) and returns
+  // a base64 dataUrl for the panel's vision call. NEVER rejects, never returns non-image types.
+  function fetchLinkImage(url) { return gmFetchImageDataUrl(url); }
+  // v162: same byte fetch for a Discord CDN attachment image — exact host allowlist only
+  // (cdn.discordapp.com / media.discordapp.net, no auth header), https only, fail-open null.
+  var ATTACH_IMG_HOSTS = { 'cdn.discordapp.com': 1, 'media.discordapp.net': 1 };
+  function fetchAttachmentImage(url) {
+    var u = String(url == null ? '' : url).trim().slice(0, 600);
+    var hm = u.match(/^https:\/\/([^\/:?#]+)/i);
+    if (!hm || !ATTACH_IMG_HOSTS[hm[1].toLowerCase()]) { log('[wire:attach] image fetch rejected (host off the Discord CDN allowlist)'); return Promise.resolve(null); }
+    return gmFetchImageDataUrl(u);
+  }
+  function gmFetchImageDataUrl(url) {
+    var u = String(url == null ? '' : url).trim().slice(0, 600);
+    if (!/^https:\/\//i.test(u)) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var idone = settleOnce(resolve);
+      var ito = setTimeout(function () { idone(null); }, 10000);
+      try {
+        GM_xmlhttpRequest({ method: 'GET', url: u, anonymous: true, responseType: 'arraybuffer', headers: { 'User-Agent': UA },
+          onload: function (r) {
+            clearTimeout(ito);
+            try {
+              if (r.status < 200 || r.status >= 300 || !r.response) return idone(null);
+              var bytes = new Uint8Array(r.response);
+              if (!bytes.length || bytes.length > 2000000) { log('[wire:lookup] image rejected (' + bytes.length + ' bytes)'); return idone(null); }
+              var mime = '';
+              var hm = String(r.responseHeaders || '').match(/content-type:\s*([^\r\n]+)/i);
+              if (hm) mime = hm[1].trim().toLowerCase().split(';')[0];
+              if (!/^image\/(png|jpeg|webp)$/.test(mime)) {
+                mime = (bytes[0] === 0x89 && bytes[1] === 0x50) ? 'image/png'
+                  : (bytes.length > 11 && bytes[8] === 0x57 && bytes[9] === 0x45) ? 'image/webp' : 'image/jpeg';
+              }
+              var bin = '';
+              for (var i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+              log('[wire:lookup] image fetched ' + bytes.length + 'b ' + mime);
+              idone('data:' + mime + ';base64,' + btoa(bin));
+            } catch (e) { idone(null); }
+          },
+          onerror: function () { clearTimeout(ito); idone(null); },
+          ontimeout: function () { clearTimeout(ito); idone(null); } });
+      } catch (e) { clearTimeout(ito); idone(null); }
+    });
+  }
+  try { globalThis.__chloeLinkParsers = { decodeHtmlEntities: decodeHtmlEntities, cleanMetaText: cleanMetaText, metaContent: metaContent, parseOgMeta: parseOgMeta, parseYouTubeMeta: parseYouTubeMeta, isoDurToSec: isoDurToSec, fmtDurSeconds: fmtDurSeconds, youtubeIdFromUrl: youtubeIdFromUrl, jsonStringField: jsonStringField, linkServiceOf: linkServiceOf, firstImgAlt: firstImgAlt, parseCaptionTracks: parseCaptionTracks, tracksFromPlayerJson: tracksFromPlayerJson, selectCaptionTrack: selectCaptionTrack, parseJson3Captions: parseJson3Captions, parseSrv3Captions: parseSrv3Captions, dedupeCaptionSnippets: dedupeCaptionSnippets }; } catch (e) {}
   // F2 feed validation (pure — shared by setNewsFeeds + import firewall).
   // Returns {ok, feeds} or {ok:false, reason}. Never throws.
   function validateNewsFeeds(raw, knownChannels) {
@@ -1043,24 +2122,58 @@ function __chloeWire(Shell) {
     return chain.then(function () { return msgs; });
   }
 
+  // v186: plain-language DM-open failures. Discord's raw answers (50033
+  // Invalid Recipient(s) etc.) name no cause; the preflight in openDM catches
+  // bot/self/not-found definitively, and this maps whatever still fails.
+  // Pure (message in -> reason out) so probes can pin every mapping.
+  function dmOpenErrReason(msg, uid) {
+    msg = String((msg && msg.message) || msg || '');
+    if (/bot account|no Discord user with ID|Chloe herself/.test(msg)) return msg;   // preflight verdicts pass through untouched
+    if (/50033/.test(msg)) return 'Discord refused that recipient (Invalid Recipient(s)): the ID may not exist, may be a bot account, or Chloe may share no server with them — re-copy the USER id (right-click the person → Copy User ID; a channel/server ID will not work) and confirm Chloe is in a server with them';
+    if (/50007|50013/.test(msg)) return 'Discord refused: that user cannot receive messages from Chloe (their DMs are closed to server members, or they blocked the bot) — ask them to allow DMs from server members, then retry';
+    if (/HTTP 403/.test(msg)) return 'Discord forbade it (403): Chloe lacks access — check the bot token/validate, and that the recipient has not blocked the bot';
+    return msg || 'open DM failed (unknown error)';
+  }
+  try { globalThis.__chloeDm = { dmOpenErrReason: dmOpenErrReason, engineOpenDM: engineOpenDM, startDmEngine: startDmEngine, gatewayMessageCreate: gatewayMessageCreate }; } catch (e) {}   // v189: + enrollment seams (probes)
   var transport = {
     getMe: function () { return requestJSON('GET', '/users/@me'); },
     getMessagesAfter: function (channelId, afterId, limit) {
+      postStage(channelId, 'read', 'requesting');
       return requestJSON('GET', '/channels/' + channelId + '/messages?limit=' + (limit || 50) + (afterId ? '&after=' + afterId : ''))
-        .then(function (msgs) { return translateInbound(channelId, msgs); });
+        .then(function (msgs) {
+          postStage(channelId, 'read', 'processing', null, Array.isArray(msgs) ? msgs.length : 0);
+          return translateInbound(channelId, msgs);
+        }, function (err) { postStage(channelId, 'read', 'failed', err && err.status); throw err; });
     },
     getRecentMessages: function (channelId, limit) {
       return requestJSON('GET', '/channels/' + channelId + '/messages?limit=' + (limit || 30));   // newest window, no cursor — catches reactions added after a message scrolled past
     },
     sendMessage: function (channelId, text, opts) {
-      var body = { content: gateContent(text).slice(0, 1900), allowed_mentions: allowedMentions() };
+      var gated = gatedBody(text);   // v187: never post an empty content (Discord 50035) — refuse plainly instead
+      if (!gated) return Promise.reject(new Error('empty message after output gates — nothing sent (the text was only gated content: links/emoji/channel-links)'));
+      var body = { content: gated, allowed_mentions: allowedMentions() };
+      var hadRef = false;
       if (opts && opts.replyTo) {
         // Native reply threading: visually attaches its answer to the message it answers.
         // fail_if_not_exists:false -> if the target was deleted, the send still goes through plain.
+        // v188: but a SYSTEM-message target is refused outright (50035) — retry plain below.
         body.message_reference = { message_id: String(opts.replyTo), fail_if_not_exists: false };
         body.allowed_mentions = Object.assign({}, body.allowed_mentions, { replied_user: false });   // never ping via the reply itself
+        hadRef = true;
       }
-      return requestJSON('POST', '/channels/' + channelId + '/messages', { json: true, body: body });
+      function attempt(b) {
+        return requestJSON('POST', '/channels/' + channelId + '/messages', { json: true, body: b }).then(function (res) {
+          postStage(channelId, 'post', 'accepted'); return res;
+        }, function (err) { postStage(channelId, 'post', 'failed', err && err.status); throw err; });
+      }
+      postStage(channelId, 'post', 'requesting');
+      return attempt(body).then(null, function (err) {
+        if (!hadRef || !isSystemReplyRefusal(err)) throw err;   // v188: only the system-target refusal retries — everything else surfaces as before
+        var plain = { content: body.content, allowed_mentions: Object.assign({}, body.allowed_mentions) };
+        delete plain.allowed_mentions.replied_user;   // no reference → no replied_user key either
+        postStage(channelId, 'post', 'requesting');
+        return attempt(plain);
+      });
     },
     getMessage: function (channelId, messageId) {
       return requestJSON('GET', '/channels/' + channelId + '/messages/' + messageId, {});
@@ -1073,6 +2186,7 @@ function __chloeWire(Shell) {
       if (g.title) g.title = gateContent(String(g.title)).slice(0, 256);
       if (g.description) g.description = gateContent(String(g.description)).slice(0, 4000);
       if (Array.isArray(g.fields)) g.fields = g.fields.map(function (f) { return Object.assign({}, f, { name: gateContent(String(f.name || '')).slice(0, 256), value: gateContent(String(f.value || '')).slice(0, 1024) }); });
+      if (!g.title && !g.description && !(g.fields && g.fields.some(function (f) { return f.name || f.value; }))) return Promise.reject(new Error('empty embed after output gates — nothing sent'));   // v187
       return requestJSON('POST', '/channels/' + channelId + '/messages', { json: true, body: { embeds: [g], allowed_mentions: allowedMentions() } });
     },
     addReaction: function (channelId, messageId, emoji) {
@@ -1082,13 +2196,16 @@ function __chloeWire(Shell) {
       return requestJSON('DELETE', '/channels/' + channelId + '/messages/' + messageId + '/reactions/' + encodeURIComponent(emoji) + '/@me', {});
     },
     editMessage: function (channelId, messageId, text) {
-      return requestJSON('PATCH', '/channels/' + channelId + '/messages/' + messageId, { json: true, body: { content: gateContent(text).slice(0, 1900), allowed_mentions: allowedMentions() } });
+      var gatedE = gatedBody(text);   // v187: same empty-content guard as sendMessage
+      if (!gatedE) return Promise.reject(new Error('empty message after output gates — nothing sent (the text was only gated content: links/emoji/channel-links)'));
+      return requestJSON('PATCH', '/channels/' + channelId + '/messages/' + messageId, { json: true, body: { content: gatedE, allowed_mentions: allowedMentions() } });
     },
     editEmbed: function (channelId, messageId, embed) {   // thoughts-card rotation: same gates as sendEmbed
       var g = Object.assign({}, embed);
       if (g.title) g.title = gateContent(String(g.title)).slice(0, 256);
       if (g.description) g.description = gateContent(String(g.description)).slice(0, 4000);
       if (Array.isArray(g.fields)) g.fields = g.fields.map(function (f) { return Object.assign({}, f, { name: gateContent(String(f.name || '')).slice(0, 256), value: gateContent(String(f.value || '')).slice(0, 1024) }); });
+      if (!g.title && !g.description && !(g.fields && g.fields.some(function (f) { return f.name || f.value; }))) return Promise.reject(new Error('empty embed after output gates — nothing sent'));   // v187
       return requestJSON('PATCH', '/channels/' + channelId + '/messages/' + messageId, { json: true, body: { embeds: [g], allowed_mentions: allowedMentions() } });
     },
     deleteMessage: function (channelId, messageId) {   // thoughts-card rotation fallback (204 on success)
@@ -1104,11 +2221,42 @@ function __chloeWire(Shell) {
         return (g && (g.approximate_member_count || g.member_count)) || 0;
       });
     },
-    getReactions: function (channelId, messageId, emoji) { return requestJSON('GET', '/channels/' + channelId + '/messages/' + messageId + '/reactions/' + encodeURIComponent(emoji) + '?limit=10', {}); },
+    getReactions: function (channelId, messageId, emoji) { return requestJSON('GET', '/channels/' + channelId + '/messages/' + messageId + '/reactions/' + encodeURIComponent(emoji) + '?limit=100', {}); },   // v190: was limit=10 — author/mod reactors past the first page were invisible to summon/proc/anchor checks
     getMember: function (guildId, userId) { return requestJSON('GET', '/guilds/' + guildId + '/members/' + userId, {}); },
     // P9: guild audit-log read-back (needs VIEW_AUDIT_LOG; 403 otherwise — the sweep treats that as deny-and-remember).
     getAuditLog: function (guildId, actionType, limit) {
       return requestJSON('GET', '/guilds/' + guildId + '/audit-logs?action_type=' + Number(actionType) + '&limit=' + Math.max(1, Math.min(20, Number(limit) || 10)), {});
+    },
+    // R5 native QUERY verbs (rotate-45): Discord REST-only subset, exact hosts,
+    // bot-token auth like every other transport here, 15s timeout, fail-open
+    // {ok:false} at the engine boundary (the engine turns rejections into
+    // honest acks — red-room fix precedent: never reject runSkill).
+    pollPost: function (channelId, draft) {
+      var body = { question: { text: draft.question }, answers: draft.options.map(function (o) { return { poll_media: { text: o } }; }), duration: draft.duration, allow_multiselect: false, layout_type: 1 };
+      return requestJSON('POST', '/channels/' + channelId + '/messages', { json: true, body: { poll: body }, timeoutMs: 15000 });
+    },
+    pollExpire: function (channelId, messageId) {
+      return requestJSON('POST', '/channels/' + channelId + '/polls/' + messageId + '/expire', { json: true, body: {}, timeoutMs: 15000 });
+    },
+    threadOpen: function (channelId, opts) {
+      var body = { name: opts.name, auto_archive_duration: 1440, type: 11 };
+      if (opts.slowmode) body.rate_limit_per_user = opts.slowmode;
+      return requestJSON('POST', '/channels/' + channelId + '/threads', { json: true, body: body, timeoutMs: 15000 });
+    },
+    threadArchive: function (channelId, archived) {
+      return requestJSON('PATCH', '/channels/' + channelId, { json: true, body: { archived: !!archived }, timeoutMs: 15000 });
+    },
+    guildEvents: function (guildId, limit) {
+      return requestJSON('GET', '/guilds/' + guildId + '/scheduled-events?with_user_count=true', { timeoutMs: 15000 }).then(function (list) {
+        return Array.isArray(list) ? list.slice(0, Math.max(1, Math.min(10, limit || 5))) : [];
+      });
+    },
+    guildEmotes: function (guildId) {
+      return requestJSON('GET', '/guilds/' + guildId + '/emojis', { timeoutMs: 15000 }).then(function (em) {
+        return requestJSON('GET', '/guilds/' + guildId + '/stickers', { timeoutMs: 15000 }).then(function (st) {
+          return { emojis: Array.isArray(em) ? em : [], stickers: Array.isArray(st) ? st : [] };
+        }, function () { return { emojis: Array.isArray(em) ? em : [], stickers: [] }; });
+      });
     },
     getMessagesBefore: function (channelId, beforeId, limit) {
       return requestJSON('GET', '/channels/' + channelId + '/messages?limit=' + (limit || 100) + (beforeId ? '&before=' + beforeId : ''));
@@ -1127,9 +2275,38 @@ function __chloeWire(Shell) {
       fd.append('files[0]', blob, 'chloe.' + ext);
       return requestJSON('POST', '/channels/' + channelId + '/messages', { formData: fd });
     },
+    // v174: post an arbitrary file as a native attachment (multipart). file = {filename, bytes
+    // (Uint8Array/ArrayBuffer) or text content via bytes-as-string, contentType, caption}.
+    // Background-task reports arrive as stored zips renamed .zip.txt (Discord carries the
+    // bytes as a text file; the reader renames to .zip to unpack). Same request layer as
+    // sendImage — boundary headers are set there, never here.
+    sendFile: function (channelId, file) {
+      var f = file || {};
+      var name = String(f.filename || 'chloe-file.txt').slice(0, 100);
+      var data = f.bytes;
+      var blob = (data instanceof Uint8Array || data instanceof ArrayBuffer)
+        ? new Blob([data], { type: f.contentType || 'application/octet-stream' })
+        : new Blob([String(data == null ? '' : data)], { type: f.contentType || 'text/plain' });
+      var fd = new FormData();
+      fd.append('payload_json', JSON.stringify({ content: gateContent(f.caption || '').slice(0, 1900), allowed_mentions: allowedMentions() }));
+      fd.append('files[0]', blob, name);
+      return requestJSON('POST', '/channels/' + channelId + '/messages', { formData: fd });
+    },
     openDM: function (userId) {
-      return requestJSON('POST', '/users/@me/channels', { json: true, body: { recipient_id: String(userId) } })
-        .then(function (ch) { return ch && ch.id; });
+      var uid = String(userId || '').trim();
+      var create = function () { return requestJSON('POST', '/users/@me/channels', { json: true, body: { recipient_id: uid } }); };
+      // v186 preflight: name the recipient problem BEFORE the opaque 50033.
+      // Definite verdicts (not found / bot / self) throw plain reasons; any
+      // other preflight failure (network, 401…) falls through to the POST.
+      return requestJSON('GET', '/users/' + uid).then(function (u) {
+        if (u && String(u.id) === String(cfgGet('botUserId', '') || '')) throw new Error('that ID is Chloe herself (@' + (u.username || uid) + ') — she cannot DM herself');
+        if (u && u.bot) throw new Error('that ID is a bot account (@' + (u.username || uid) + ') — Discord will not let Chloe open a DM with another bot; talk to it in a server channel instead (if it ever DMs Chloe first, that session appears automatically)');
+        return create();
+      }, function (e) {
+        if (e && (e.status === 404 || /10013/.test(String(e.message || '')))) throw new Error('no Discord user with ID ' + uid + ' — check you copied the USER id (right-click the person → Copy User ID), not a channel or server ID');
+        return create();
+      }).then(function (ch) { return ch && ch.id; })
+        .catch(function (e) { throw new Error(dmOpenErrReason(e)); });
     }
   };
   // #3: outbound send cap. The engine already spaces text sends, but greet/reply/image/beat lanes and
@@ -1144,11 +2321,222 @@ function __chloeWire(Shell) {
         return new Promise(function (res) { setTimeout(res, wait); }).then(function () { lastSendAt = Date.now(); return fn.apply(transport, args); });
       };
       var ret = sendQueue.then(run, run);   // run regardless of the previous send's outcome
-      sendQueue = ret.catch(function () {}); // keep the chain alive for the next caller
+      sendQueue = ret.catch(function (e) { noteSwallowed('paced-send', e); }); // keep the chain alive for the next caller (ret itself still rejects to the caller)
       return ret;
     };
   }
-  ['sendMessage', 'sendEmbed', 'sendImage'].forEach(function (k) { var orig = transport[k]; transport[k] = paced(orig); });
+  ['sendMessage', 'sendEmbed', 'sendImage', 'sendFile'].forEach(function (k) { var orig = transport[k]; transport[k] = paced(orig); });   // v174: +sendFile (paced like every post)
+  try { if (globalThis.__chloeSend) globalThis.__chloeSend.sendMessage = transport.sendMessage; } catch (e) {}   // v188: test seam (paced transport)
+
+  // ---- v175 per-user doc store: IndexedDB in this browser (Dexie-style schema) -------------
+  // DB `chloe-docs` v2 (v176 adds the docs.messageId index for provenance excision; v1 DBs upgrade in place): store `docs` (keyPath id; indexes userId/kind/updatedAt/messageId) + store
+  // `tokens` (keyPath id = token + '\0' + docId; indexes token/docId/userId) — the inverted
+  // index behind engine doc_recall. Served to the engine as cfg.docStore with the contract
+  // {put,get,listByUser,search,del,deleteUser,countAll}; EVERY op rejects when IndexedDB is
+  // unavailable so the engine falls back to its own per-user store bucket (never silent-empty).
+  // Docs are keyed by Discord user id: one person's docs are only ever listed/searched for that
+  // person (the engine re-checks userId on every hit regardless). Nothing here leaves the
+  // browser except snippets the model pulls into a reply via the Perchance AI lane.
+  var _docDbP = null;
+  function docDbOpen() {
+    if (_docDbP) return _docDbP;
+    _docDbP = new Promise(function (resolve) {
+      try {
+        var idb = (typeof indexedDB !== 'undefined' && indexedDB) || null;
+        if (!idb) { resolve(null); return; }
+        var req = idb.open('chloe-docs', 2);
+        req.onupgradeneeded = function (ev) {
+          var db = req.result;
+          if (!db.objectStoreNames.contains('docs')) {
+            var ds = db.createObjectStore('docs', { keyPath: 'id' });
+            ds.createIndex('userId', 'userId', { unique: false });
+            ds.createIndex('kind', 'kind', { unique: false });
+            ds.createIndex('updatedAt', 'updatedAt', { unique: false });
+            ds.createIndex('messageId', 'messageId', { unique: false });   // v176
+          } else {
+            // v1 -> v2: add the messageId index to the existing store (upgrade tx is live here)
+            try {
+              var exDs = ev.target.transaction.objectStore('docs');
+              if (!exDs.indexNames.contains('messageId')) exDs.createIndex('messageId', 'messageId', { unique: false });
+            } catch (eIx) {}
+          }
+          if (!db.objectStoreNames.contains('tokens')) {
+            var ts = db.createObjectStore('tokens', { keyPath: 'id' });
+            ts.createIndex('token', 'token', { unique: false });
+            ts.createIndex('docId', 'docId', { unique: false });
+            ts.createIndex('userId', 'userId', { unique: false });
+          }
+        };
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { resolve(null); };
+        req.onblocked = function () { resolve(null); };
+      } catch (e) { resolve(null); }
+    });
+    return _docDbP;
+  }
+  function docReq(req) {
+    return new Promise(function (res, rej) {
+      req.onsuccess = function () { res(req.result); };
+      req.onerror = function () { rej(req.error || new Error('idb request failed')); };
+    });
+  }
+  function docTxDone(tx) {
+    return new Promise(function (res, rej) {
+      tx.oncomplete = function () { res(true); };
+      tx.onerror = function () { rej(tx.error || new Error('idb tx failed')); };
+      tx.onabort = function () { rej(tx.error || new Error('idb tx aborted')); };
+    });
+  }
+  function docTokensOf(doc) {
+    var seen = {}, out = [];
+    var hay = (String((doc && doc.title) || '') + ' ' + ((doc && doc.tags) || []).join(' ') + ' ' + String((doc && doc.body) || '')).toLowerCase();
+    var m = hay.match(/[a-z0-9]{3,}/g) || [];
+    m.forEach(function (t) { if (!seen[t] && out.length < 1500) { seen[t] = 1; out.push(t); } });
+    return out;
+  }
+  function docDbTx(storeNames, mode) {
+    return docDbOpen().then(function (db) {
+      if (!db) throw new Error('indexedDB unavailable');
+      return db.transaction(storeNames, mode);
+    });
+  }
+  var DOC_STORE_IDB = {
+    put: function (doc) {
+      return docDbTx(['docs', 'tokens'], 'readwrite').then(function (tx) {
+        var docs = tx.objectStore('docs'), toks = tx.objectStore('tokens');
+        var done = docTxDone(tx);
+        // drop the doc's old token rows first (upsert), then write doc + fresh tokens
+        var cur = toks.index('docId').getAllKeys(doc.id);
+        var chain = docReq(cur).then(function (keys) {
+          (keys || []).forEach(function (k) { toks.delete(k); });
+        });
+        chain.then(function () {
+          docs.put(doc);
+          docTokensOf(doc).forEach(function (t) {
+            toks.put({ id: t + '\u0000' + doc.id, token: t, docId: doc.id, userId: doc.userId });
+          });
+        }, function (e) { noteSwallowed('docstore token reindex', e); });
+        return done.then(function () { return doc; });
+      });
+    },
+    get: function (id) {
+      return docDbTx(['docs'], 'readonly').then(function (tx) {
+        return docReq(tx.objectStore('docs').get(id)).then(function (v) { return v || null; });
+      });
+    },
+    listByUser: function (userId, limit) {
+      return docDbTx(['docs'], 'readonly').then(function (tx) {
+        return docReq(tx.objectStore('docs').index('userId').getAll(String(userId))).then(function (rows) {
+          var arr = Array.isArray(rows) ? rows : [];
+          arr.sort(function (a, b) { return ((b && b.updatedAt) || 0) - ((a && a.updatedAt) || 0); });
+          return arr.slice(0, Math.max(1, Math.floor(Number(limit)) || 50));
+        });
+      });
+    },
+    search: function (userId, tokens, limit) {
+      var uid = String(userId);
+      return docDbTx(['docs', 'tokens'], 'readonly').then(function (tx) {
+        var toks = tx.objectStore('tokens'), docs = tx.objectStore('docs');
+        var want = (Array.isArray(tokens) ? tokens : []).slice(0, 12);
+        var chain = Promise.resolve({}), seen = {};
+        want.forEach(function (t) {
+          chain = chain.then(function (acc) {
+            return docReq(toks.index('token').getAll(String(t))).then(function (rows) {
+              (rows || []).forEach(function (r) { if (r && String(r.userId) === uid) acc[r.docId] = 1; });
+              return acc;
+            }, function (e) { noteSwallowed('docstore search token', e); return acc; });
+          });
+        });
+        return chain.then(function (acc) {
+          var ids = Object.keys(acc).slice(0, 200);
+          var got = Promise.resolve([]);
+          ids.forEach(function (id) {
+            got = got.then(function (arr) {
+              return docReq(docs.get(id)).then(function (d) { if (d && String(d.userId) === uid) arr.push(d); return arr; }, function (e) { noteSwallowed('docstore search doc', e); return arr; });
+            });
+          });
+          return got.then(function (arr) { return arr.slice(0, Math.max(1, Math.floor(Number(limit)) || 50)); });
+        });
+      });
+    },
+    del: function (id) {
+      return docDbTx(['docs', 'tokens'], 'readwrite').then(function (tx) {
+        var docs = tx.objectStore('docs'), toks = tx.objectStore('tokens');
+        var done = docTxDone(tx), existed = false;
+        var chain = docReq(docs.get(id)).then(function (d) { existed = !!d; });
+        chain.then(function () {
+          return docReq(toks.index('docId').getAllKeys(id)).then(function (keys) {
+            (keys || []).forEach(function (k) { toks.delete(k); });
+            docs.delete(id);
+          });
+        }, function (e) { noteSwallowed('docstore delete', e); });
+        return done.then(function () { return existed; });
+      });
+    },
+    deleteUser: function (userId) {
+      var uid = String(userId);
+      return docDbTx(['docs', 'tokens'], 'readwrite').then(function (tx) {
+        var docs = tx.objectStore('docs'), toks = tx.objectStore('tokens');
+        var done = docTxDone(tx), n = 0;
+        var chain = docReq(docs.index('userId').getAllKeys(uid)).then(function (ids) {
+          n = (ids || []).length;
+          (ids || []).forEach(function (id) { docs.delete(id); });
+          return docReq(toks.index('userId').getAllKeys(uid));
+        }).then(function (keys) {
+          (keys || []).forEach(function (k) { toks.delete(k); });
+        });
+        chain.then(function () {}, function (e) { noteSwallowed('docstore deleteUser', e); });
+        return done.then(function () { return n; });
+      });
+    },
+    countAll: function () {
+      return docDbTx(['docs'], 'readonly').then(function (tx) {
+        return docReq(tx.objectStore('docs').count());
+      });
+    },
+    // v176: delete every doc sourced from one Discord message (excise/clean provenance).
+    delByMessage: function (messageId) {
+      var mid = String(messageId || '');
+      if (!mid) return Promise.resolve(0);
+      return docDbTx(['docs', 'tokens'], 'readwrite').then(function (tx) {
+        var docs = tx.objectStore('docs'), toks = tx.objectStore('tokens');
+        var done = docTxDone(tx), n = 0;
+        var chain = docReq(docs.index('messageId').getAllKeys(mid)).then(function (ids) {
+          var seq = Promise.resolve();
+          (ids || []).forEach(function (id) {
+            seq = seq.then(function () {
+              return docReq(toks.index('docId').getAllKeys(id)).then(function (keys) {
+                (keys || []).forEach(function (k) { toks.delete(k); });
+                docs.delete(id); n++;
+              });
+            });
+          });
+          return seq;
+        });
+        chain.then(function () {}, function (e) { noteSwallowed('docstore delByMessage', e); });
+        return done.then(function () { return n; });
+      });
+    },
+    // v176: backup export listing (newest first, capped) + whole-store clear (factory reset / GC).
+    listAll: function (limit) {
+      return docDbTx(['docs'], 'readonly').then(function (tx) {
+        return docReq(tx.objectStore('docs').getAll()).then(function (rows) {
+          var arr = Array.isArray(rows) ? rows : [];
+          arr.sort(function (a, b) { return ((b && b.updatedAt) || 0) - ((a && a.updatedAt) || 0); });
+          return arr.slice(0, Math.max(1, Math.floor(Number(limit)) || 5000));
+        });
+      });
+    },
+    clearAll: function () {
+      return docDbTx(['docs', 'tokens'], 'readwrite').then(function (tx) {
+        var docs = tx.objectStore('docs'), toks = tx.objectStore('tokens');
+        var done = docTxDone(tx), n = 0;
+        var chain = docReq(docs.count()).then(function (c) { n = Number(c) || 0; docs.clear(); toks.clear(); });
+        chain.then(function () {}, function (e) { noteSwallowed('docstore clearAll', e); });
+        return done.then(function () { return n; });
+      });
+    }
+  };
 
   // ---- bidirectional link plumbing: userscript -> page (brain) ------------------------
   // The page (generator HTML panel) is the only context that can run aiTextPlugin, so the
@@ -1272,7 +2660,7 @@ function __chloeWire(Shell) {
       catch (e) { clearTimeout(t); callPending.delete(nonce); resolve({ ok: false, reason: 'post failed' }); }
     });
   }
-  function pushEvent(name, value) { if (!pageSource) return; try { pageSource.postMessage({ __chloe: 1, kind: 'event', name: name, value: value }, replyTarget(pageOrigin)); } catch (e) {} }
+  function pushEvent(name, value) { if (!pageSource) return; try { pageSource.postMessage({ __chloe: 1, kind: 'event', name: name, value: value }, replyTarget(pageOrigin)); } catch (e) { try { traceErr('event', '[swallowed] panel postMessage failed: ' + scrubPII(String((e && e.message) || e)).slice(0, 160)); } catch (e2) {} } }
 
   // ---- D2: brain offload --------------------------------------------------------------
   // Every brain call goes through here: if this is the queen and an idle worker exists, the job
@@ -1353,12 +2741,10 @@ function __chloeWire(Shell) {
       });
     }
     var t0 = Date.now();
-    var p = (tabBridge && TAB_ROLE === 'queen')
-      ? tabBridge.dispatchJob('brain', { kind: kind, args: args, timeoutMs: timeoutMs }, timeoutMs + 5000, local)
-      : local();
+    var p = local();
     return Promise.resolve(p).then(function (res) {
       // Account honestly: an ANSWER (even {ok:false, declined}) means the wire works — breaker
-      // success. A transport failure (page timeout, lost page, dead worker) must count as failure,
+      // success. A transport failure (page timeout or lost page) must count as failure,
       // or the breaker never opens and timeouts just inflate srtt toward the 90s ceiling.
       if (res && res.ok) { pageFails = 0; brainMeter.record(kind, Date.now() - t0, true); }
       else if (isTransportFailure(res)) { notePageFailure(res); brainMeter.record(kind, null, false); }
@@ -1372,12 +2758,10 @@ function __chloeWire(Shell) {
   }
 
   // Fan an ARRAY of independent jobs out concurrently — the map step of the deliberation loop's
-  // map-reduce. Each job rides brainCall (so each leases a distinct idle worker via dispatchJob's
-  // round-robin busy/idle gating; the genuinely parallel resource is one broker PER worker tab).
-  // Jobs that fall back to local run one at a time down the local line (each starts as soon as the
-  // previous settles, with its timeout covering the run only); with K=0 (single-tab) the whole batch
-  // degrades to sequential-local, identical results, just slower. Resolves an
-  // array of {ok,value} in input order. A single job's failure doesn't sink the batch.
+  // map-reduce. Each job rides brainCall down the SHARED local text/image lines (single-tab mode;
+  // the retired tab pool/worker offload is gone — config.setPoolSize/bridge.* refuse), so a batch
+  // runs sequentially-local with each job's timeout starting only when it reaches the head of its
+  // line. Resolves an array of {ok,value} in input order. A single job's failure doesn't sink the batch.
   function brainCallBatch(kind, argsList, timeoutMs) {
     if (!Array.isArray(argsList) || !argsList.length) return Promise.resolve([]);
     return Promise.all(argsList.map(function (a) {
@@ -1388,6 +2772,19 @@ function __chloeWire(Shell) {
   // ---- engine wiring ------------------------------------------------------------------
   var engines = {};   // D3: channelId -> engine (each with its own namespaced store)
   var lastPoll = null;
+  var postDiagnostics = Object.create(null);
+  function postStage(cid, key, stage, http, count) {
+    var v = postDiagnostics[cid] || (postDiagnostics[cid] = {});
+    var row = { stage: stage, at: Date.now() };
+    if (typeof http === 'number' && http >= 100 && http <= 599) row.http = http;
+    if (typeof count === 'number') row.count = count;
+    v[key] = row;
+  }
+  function postSnapshot() {
+    return channelList().map(function (cid, index) {
+      return { channel: index + 1, running: !!(engines[cid] && engines[cid].isRunning()), readEnabled: chanGate(cid, 'read'), speakEnabled: chanGate(cid, 'speak'), stages: postDiagnostics[cid] || {} };
+    });
+  }
   var gatedLogged = {};   // read-gate transitions: one trace line per off/on flip, never per-poll
   // ---- global send budget (cross-engine, "one voice, many eyes") -----------------------
   // Observation is per-channel and always runs; SENDS are globally rationed. One text slot and one
@@ -1470,6 +2867,9 @@ function __chloeWire(Shell) {
         autoMod: !!cfgGet('autoMod', false),
         autoModRules: cfgGet('autoModRules', []),
         modlogCats: cfgGet('modlogCats', null),   // P11: per-category modlog toggles (null = all on; engines read at call-time, also live-patchable)
+        requireReason: !!cfgGet('requireReason', false),   // R1: reason-required gate (default off; engines read at call-time, also live-patchable)
+        warnCfg: cfgGet('warnCfg', null),   // R2: warnings config (null = defaults; engines normalize, also live-patchable)
+        antiRaid: cfgGet('antiRaid', null),   // R3: anti-raid config (null = defaults; engines normalize, also live-patchable)
         cmdMatrix: cfgGet('cmdMatrix', null),   // P12: command enable/disable matrix (null = all open; engines read at call-time, also live-patchable)
         cmdCooldownMode: cfgGet('cmdCooldownMode', null),   // R10: per-verb stall-vs-discard (null = all discard; engines read at call-time, also live-patchable)
         counting: cfgGet('counting', null),   // P5: counting game (null = off/base-10; engines read at call-time, also live-patchable)
@@ -1487,6 +2887,7 @@ function __chloeWire(Shell) {
         newsPrompt: cfgGet('newsPrompt', null), newsPodcastPrompt: cfgGet('newsPodcastPrompt', null), newsPostTemplate: cfgGet('newsPostTemplate', null),
         newsInContext: !!cfgGet('newsInContext', false),   // F2 redirect: false (default) = own 📰 rollups stay out of the reply transcript, marker folds into Thoughts instead
         newsReview: !!cfgGet('newsReview', false),   // F2 review queue: false (default) = composed rollups post immediately; true = they stage in the news queue instead
+        newsEnrichMeta: cfgGet('newsEnrichMeta', true) !== false,   // v173: news items read through the link-metadata router before composing (v191: metadata only — no automatic image describing; pictures described by-request in chat)
         newsFn: function (ctx) { return brainCall('newsRollup', ctx); },
         chanSpeak: chanGate(channelId, 'speak'), chanRead: chanGate(channelId, 'read'), chanRemember: chanGate(channelId, 'remember'),
         beats: cfgGet('beats', []),
@@ -1514,7 +2915,7 @@ function __chloeWire(Shell) {
         episodeGraph: cfgGet('episodeGraph', true),
         consolidateFn: function (ctx) { return brainCall('consolidate', ctx); },   // the “sleep” semantic pass (adaptive timeout, like every other text brainCall)
         // deliberation map-reduce: decompose/reduce are single calls; mapFn fans the independent
-        // sub-questions across worker tabs (parallel when a pool exists, sequential-local otherwise).
+        // sub-questions through the local queue.
         decomposeFn: function (ctx) { return brainCall('decompose', ctx); },
         subAnswerFn: function (ctx) { return brainCall('subanswer', ctx); },
         reduceFn: function (ctx) { return brainCall('reduce', ctx); },
@@ -1550,21 +2951,39 @@ function __chloeWire(Shell) {
         botVersion: VERSION,
         embedModel: cfgGet('embedModel', 'Xenova/bge-small-en-v1.5'),
         idleDeliberation: cfgGet('idleDeliberation', false),
-        deferredIntents: cfgGet('deferredIntents', false),
         attentionManager: cfgGet('attentionManager', true),
         selfKnowledge: cfgGet('selfKnowledge', true),
         attentionStaleWindowMs: cfgGet('attentionStaleWindowMs', 600000),
         pollBusyCeilMs: cfgGet('pollBusyCeilMs', 12000),
         volunteerCooldownMs: 45000, judgeMinConfidence: 0.6,
-        respond: function (ctx) { return brainCall('respond', ctx); },   // timeout now ADAPTIVE (the meter: srtt+4var, 10-90s; hardcoded values had been silently bypassing it since v0.54)
+        respond: function (ctx) { return brainCall('respond', ctx, 120000); },   // v192: explicit 120s — the panel hard-stops a generation at 90s (grabAiText) and answers by then; the adaptive meter (45-90s) could fire first and discard a reply the page had already written. Paint already rides 120000 the same way.
         judge: function (ctx) { return brainCall('judge', ctx); },
         recapFn: function (ctx) { return brainCall('recap', ctx); },
+        goalJudgeFn: function (ctx) { return brainCall('goalJudge', ctx); },   // v165 evidence-only goal judge (panel AI)
+        lensFn: function (ctx) { return brainCall('lens', ctx); },   // v166 DeepMoot lens stance (panel AI, tiny one-line outputs)
+        deepMootEnabled: cfgGet('deepMoot', true) !== false,
         search: function (q) { return webSearch(q); },   // model tool-loop item 2: the QUERY tool (outer scope owns the network; the engine stays pure)
         fetch: function (url) { return webFetch(url); },   // v0.90.19 second QUERY tool (same fail-open contract)
         fetchAttachmentText: function (job) { return fetchAttachmentText(job); },   // B1: Discord CDN text-file fetch (host-allowlisted, no auth, fail-open)
         attachMaxFiles: cfgGet('attachMaxFiles', 2), attachMaxChars: cfgGet('attachMaxChars', 3000), attachMaxBytes: cfgGet('attachMaxBytes', 100000),
         attachPdfMaxBytes: cfgGet('attachPdfMaxBytes', 2000000),
         almanac: function (job) { return almanacLookup(job); },   // v0.90.20 third QUERY tool
+        lookupLink: function (url, opts) { return linkLookup(url, opts); },   // v158 link lookup router (YouTube/Wikipedia/Fandom/perchance/web metadata)
+        fetchLinkImage: function (url) { return fetchLinkImage(url); },   // v161 thumbnail fetch for vision (dataUrl or null)
+        fetchTranscript: function (ref, opts) { return fetchYouTubeTranscript(ref, opts); },   // v163 YouTube captions -> {ok, snippets} | {ok:false, reason}
+        fetchAttachmentImage: function (url) { return fetchAttachmentImage(url); },   // v162 Discord CDN image fetch for vision (host-allowlisted, dataUrl or null)
+        describeImage: function (dataUrl, hint, mode) { return brainCall('describeImage', { dataUrl: dataUrl, hint: hint, mode: mode || '' }); },   // v162 caption-as-prompt for remakes (by-request); v173 'describe' mode retained for manual/by-request captions — news lane no longer calls it automatically (v191)
+        attachImageMaxBytes: cfgGet('attachImageMaxBytes', 2000000),
+        linkImageVision: cfgGet('linkImageVision', true) !== false,
+        linkLookupPrefetch: cfgGet('linkLookupPrefetch', true) !== false,
+        linkPrefetchWeb: cfgGet('linkPrefetchWeb', false) === true,   // v173: generic web auto-prefetch opt-in (default off)
+        discordRestPing: function () {
+          var now = typeof performance !== 'undefined' && performance.now ? function () { return performance.now(); } : Date.now;
+          var start = now();
+          return rawRequest('GET', '/users/@me', { timeoutMs: 5000 }).then(function (r) {
+            return r.status >= 200 && r.status < 300 ? now() - start : null;
+          });
+        },
         typing: gateSpeak(channelId, 'typing', function (cid) { return transport.startTyping(cid); }),
         react: gateSpeak(channelId, 'react', function (cid, mid, emoji) { return transport.addReaction(cid, mid, emoji); }),
         // unreact is DELIBERATELY ungated: removing our own ack is hygiene, not speech — a speak-gate
@@ -1574,20 +2993,25 @@ function __chloeWire(Shell) {
         ackReactions: cfgGet('ackReactions', true),
         singleParagraph: cfgGet('singleParagraph', false),
         toolsEnabled: !!cfgGet('toolsEnabled', false),
+        linkLookupPrefetch: cfgGet('linkLookupPrefetch', true) !== false,
         converseEngine: cfgGet('converseEngine', true) !== false,
-        trustHardening: cfgGet('trustHardening', true) !== false,
-        bondLadder: cfgGet('bondLadder', true) !== false,
         reactionTracking: cfgGet('reactionTracking', true),
         serverMemberCount: cfgGet('serverMemberCount', 0),
         reactionAutoHighlight: cfgGet('reactionAutoHighlight', true),
         recentFetch: function (n) { return transport.getRecentMessages(channelId, n); },
         getKarmaGuild: getKarmaGuildData,
-        reactionUsers: function (messageId, emoji) { return transport.getReactions(channelId, messageId, emoji); },   // bounded (limit 10): its messages + positive set only
+        reactionUsers: function (messageId, emoji) { return transport.getReactions(channelId, messageId, emoji); },   // bounded (limit 100 since v190): its messages + positive set only
         fetchMessage: function (messageId) { return transport.getMessage(channelId, messageId); },
+        pollPost: function (chId, draft) { return transport.pollPost(chId || channelId, draft); },   // R5: native poll create (Create Message shape)
+        pollExpire: function (chId, messageId) { return transport.pollExpire(chId || channelId, messageId); },   // R5: native poll end
+        pollRead: function (chId, messageId) { return transport.getMessage(chId || channelId, messageId); },   // R5: poll results ride the message read
+        threadOpen: function (chId, opts) { return transport.threadOpen(chId || channelId, opts); },   // R5: thread without message (public)
+        threadArchive: function (chId, archived) { return transport.threadArchive(chId || channelId, archived); },   // R5: archive this channel (if a thread)
+        guildEvents: function (gid, limit) { return transport.guildEvents(gid, limit); },   // R5: scheduled events read
+        guildEmotes: function (gid) { return transport.guildEmotes(gid); },   // R5: emoji + stickers read
         reactionSummon: cfgGet('reactionSummon', false),
         defer: function (fn, ms) { return setTimeout(fn, ms); },   // completion-driven dispatch + typing keep-alive (DESIGN-roundtrip.md)
         typingRefreshMs: cfgGet('typingRefreshMs', 8000),
-        relationshipTrust: cfgGet('relationshipTrust', true),
         ownAffect: cfgGet('ownAffect', true),
         proceduralModes: cfgGet('proceduralModes', true),
         procRules: cfgGet('procRules', []),
@@ -1596,9 +3020,13 @@ function __chloeWire(Shell) {
         ackImageEmoji: cfgGet('ackImageEmoji', '\ud83d\uddbc\ufe0f'),   // picture frame: painting
         paint: function (req) { return brainCall('paint', { prompt: req.prompt, resolution: req.resolution }, 120000); },
         sendImage: gateSpeak(channelId, 'sendImage', function (cid, dataUrl, caption) { return transport.sendImage(cid, dataUrl, caption); }),
+        sendFile: gateSpeak(channelId, 'sendFile', function (cid, file) { return transport.sendFile(cid, file); }),   // v174: background-task report files
+        bgTasks: cfgGet('bgTasks', true) !== false,   // v174: background task lane on/off
+        docMemory: cfgGet('docMemory', true) !== false,   // v175: per-user saved-doc store on/off
+        docStore: cfgGet('docMemory', true) !== false ? DOC_STORE_IDB : null,   // v175: IndexedDB-backed (rejects when unavailable -> engine store-bucket fallback)
         renderLongText: renderLongText,   // P16: canvas text-card renderer (page context — never throws, null when headless)
         longTextImage: cfgGet('longTextImage', null),   // P16: {on, threshold} (null = on/1500; engine normalizes + live-patches)
-        openDM: function (uid) { return transport.openDM(uid).then(function (dmId) { if (dmId) recordDMSession(dmId, uid, ''); return dmId; }); },
+        openDM: engineOpenDM,   // v189: records the session AND starts its engine (record-only before — engine-opened DMs went unpolled until a restart)
         onChannelGone: function (chId) {
           if (isDMChannel(chId)) {
             var s = dmSessions(); if (s[chId]) { delete s[chId]; cfgSet('dmSessions', s); }
@@ -1643,7 +3071,11 @@ function __chloeWire(Shell) {
           return transport.sendMessage(t, text, opts);
         },
         fetchText: fetchText,   // F2: config-allowlisted sitemap fetch (fail-open, never rejects)
+        onReplyStage: function (stage, http) { postStage(channelId, 'reply', stage, http); },
         onPoll: function (summary) {
+          if (summary) {
+            postStage(channelId, 'poll', summary.lockSkip ? 'channel-lock' : summary.gated ? 'read-gate-off' : 'completed', null, Number(summary.ingested) || 0);
+          }
           lastPoll = summary; if (summary && typeof summary === 'object') summary.channelId = channelId; pushEvent('poll', summary);
           if (summary && summary.gated) {
             if (!gatedLogged[channelId]) { gatedLogged[channelId] = true; trace('poll', 'channel ' + channelId + ' read gate is off — skipping polls (no fetch, no replies, no memory)'); }
@@ -1706,7 +3138,7 @@ function __chloeWire(Shell) {
             var __ds = summary.dmSession;
             if (/^\d+$/.test(String(__ds.channelId || '')) && /^\d+$/.test(String(__ds.user || ''))) {
               recordDMSession(String(__ds.channelId), String(__ds.user), String(__ds.name || ''));
-              if (cfgGet('dmReplies', true)) applyConfigChange();   // start polling the new DM
+              if (cfgGet('dmReplies', true)) startDmEngine(String(__ds.channelId));   // v189: targeted start of just the new DM engine (was full stop/rebuild)
             }
           }
           if (summary && summary.dmForgetTouched) {   // DM-2: a !chloe dm stop closed the caller's own session
@@ -1722,6 +3154,14 @@ function __chloeWire(Shell) {
               __cm[vk] = { off: ve.off === true, channels: __cmids(ve.channels), users: __cmids(ve.users), restrict: (/^\d{8,32}$/.test(String(ve.restrict || '')) ? String(ve.restrict) : null) };
             });
             cfgSet('cmdMatrix', __cm); patchEngines({ cmdMatrix: __cm });
+          if (summary && summary.warnCfgTouched && summary.warnCfg && typeof summary.warnCfg === 'object') {   // R2: a !chloe warnings command changed it
+            var __wc2 = { allowCustom: summary.warnCfg.allowCustom === true, toggleDm: summary.warnCfg.toggleDm !== false, showMod: summary.warnCfg.showMod === true, warnChannel: (typeof summary.warnCfg.warnChannel === 'string' && /^\d{15,25}$/.test(summary.warnCfg.warnChannel)) ? summary.warnCfg.warnChannel : null };
+            cfgSet('warnCfg', __wc2); patchEngines({ warnCfg: __wc2 });
+          }
+          if (summary && summary.antiRaidTouched && summary.antiRaid && typeof summary.antiRaid === 'object') {   // R3: a !chloe antiraid command changed it
+            var __ar2 = cleanAntiRaidCfg(summary.antiRaid);
+            if (__ar2) { cfgSet('antiRaid', __ar2); patchEngines({ antiRaid: __ar2 }); }
+          }
           if (summary && summary.cmdCooldownModeTouched && summary.cmdCooldownMode && typeof summary.cmdCooldownMode === 'object') {   // R10: a !chloe cmds command changed it
             var __cdm = {};
             Object.keys(summary.cmdCooldownMode).forEach(function (vk) {
@@ -1756,7 +3196,7 @@ function __chloeWire(Shell) {
           return presenceMaintenance(channelId);
         }
       },
-      log: function () { console.log.apply(console, arguments); try { var m7065 = Array.prototype.join.call(arguments, ' '); if (/error|fail|exception|denied|forbidden|unauthori|rate[ .]?limit|timed[ ]?out|too many|invalid|missing|corrupt|mismatch|expired|dropp|queue full|abandon|not sent|code=10003|unknown channel| 404| 403| 429| 500|reply failed/i.test(m7065)) { var mm7065 = String(m7065).slice(0, 500); traceErr('engine', mm7065); pushEvent('log', mm7065); } else if (/throttl|tool-only|dropped injection|no reply to|empty generation|skipped/i.test(m7065)) { try { traceErr('engine', String(m7065).slice(0, 500)); } catch (e77) {} } } catch (e7065) {} }
+      log: function () { console.log.apply(console, arguments); try { var m7065 = Array.prototype.join.call(arguments, ' '); if (m7065.indexOf('[swallowed]') >= 0) { var ms7065 = String(m7065).slice(0, 500); traceErr('engine', ms7065); pushEvent('dbg', ms7065); } else if (/error|fail|exception|denied|forbidden|unauthori|rate[ .]?limit|timed[ ]?out|too many|invalid|missing|corrupt|mismatch|expired|dropp|queue full|abandon|not sent|code=10003|unknown channel| 404| 403| 429| 500|reply failed/i.test(m7065)) { var mm7065 = String(m7065).slice(0, 500); traceErr('engine', mm7065); pushEvent('log', mm7065); } else if (/throttl|tool-only|dropped injection|no reply to|empty generation|skipped/i.test(m7065)) { try { traceErr('engine', String(m7065).slice(0, 500)); } catch (e77) {} } } catch (e7065) {} }
     });
     engines[channelId] = eng;
     return eng;
@@ -1816,7 +3256,7 @@ function __chloeWire(Shell) {
     try { var raw = GM_getValue(NS + 'auditSeen:' + gid, null); var o = raw ? JSON.parse(raw) : null; return (o && Array.isArray(o.ids)) ? o.ids : []; } catch (e) { return []; }
   }
   function auditSeenSet(gid, ids) {
-    try { GM_setValue(NS + 'auditSeen:' + gid, JSON.stringify({ ids: ids.slice(-200), at: Date.now() })); } catch (e) {}
+    try { GM_setValue(NS + 'auditSeen:' + gid, JSON.stringify({ ids: ids.slice(-200), at: Date.now() })); } catch (e) { noteSwallowed('audit-seen write', e); }
   }
   function auditSweep(chId) {
     return resolveGuildId(chId).then(function (gid) {
@@ -1937,7 +3377,7 @@ function __chloeWire(Shell) {
           var gid = (c && (c.guild_id || c.guildId)) || null;
           if (gid) {
             guildIdCache[ch] = gid;
-            try { GM_setValue(NS + 'guildId:' + ch, gid); } catch (eS) {}
+            try { GM_setValue(NS + 'guildId:' + ch, gid); } catch (eS) { noteSwallowed('guild-id cache write', eS); }
             var e2 = engines[ch];
             if (e2 && typeof e2.updateConfig === 'function') { try { e2.updateConfig({ guildId: gid }); } catch (eU2) {} }
             found[ch] = gid;
@@ -1973,6 +3413,26 @@ function __chloeWire(Shell) {
       return { ok: true, value: { id: me.id, username: me.username, bot: me.bot } };
     }).catch(function (e) { return { ok: false, reason: 'HTTP ' + (e.status || '?'), body: errBrief(e.body) || null }; });   // surface the error code, not the PII-bearing raw body
   }
+  // v194: Start re-validates a MISSING bot identity before engines go live. botUserId is
+  // only set by the panel Validate button, so after a factory reset (token kept, identity
+  // wiped) the engines started deaf — @mentions and @bot !ping never addressed Chloe and
+  // nobody was told (live-proven 2026-12-25). Validate failure still starts (polling and
+  // !chloe commands work) but says so loudly in the trace + panel log.
+  function startEngines() {
+    var kick = function () {
+      var es1 = ensureEngines(); if (!es1.length) return { ok: false, reason: 'no channel set' };
+      es1.forEach(function (e) { e.start(); }); cfgSet('autoResume', true);
+      return { ok: true, value: statusSnapshot() };
+    };
+    if (cfgGet('botUserId', '')) return Promise.resolve(kick());
+    return validate().then(function (v) {
+      if (!cfgGet('botUserId', '')) {
+        trace('wire', 'start: bot identity unknown after validate (' + ((v && v.reason) || 'unknown') + ') — @mentions will not address Chloe until the token validates');
+        bLog('[chloe] WARNING: bot identity unknown — @mention addressing is OFF until Validate succeeds (Setup → Validate token)');
+      }
+      return kick();
+    }, function () { return kick(); });
+  }
   function chanMap(fn) { var m = {}; channelList().forEach(function (c) { var v = fn(c); if (v !== undefined) m[c] = v; }); return m; }
   function statusSnapshot() {
     try { return statusSnapshotCore(); } catch (e) { return { version: VERSION, snapshotError: String((e && e.message) || e), channelId: cfgGet('channelId', ''), running: false }; }
@@ -1988,12 +3448,12 @@ function __chloeWire(Shell) {
       dmReplies: !!cfgGet('dmReplies', true),
       publicChannels: [primaryChannel()].concat(cfgGet('channels', []) || []).filter(Boolean),
       dmChannels: declaredDmChannels(),
+      sessionDmChannels: cfgGet('dmReplies', true) ? dmChannelIds().filter(function (c) { return declaredDmChannels().indexOf(c) < 0; }) : [],   // v183: session DMs (opened in conversation) get panel rows too — thoughts/gates/lang are per-channel-id keyed and work; kept OUT of dmChannels so Save-channels never adopts them as declared; empty when DM replies are off (no session engines then)
       ackReactions: cfgGet('ackReactions', true),
       singleParagraph: !!cfgGet('singleParagraph', false),
       toolsEnabled: !!cfgGet('toolsEnabled', false),
+        linkLookupPrefetch: cfgGet('linkLookupPrefetch', true) !== false,
       converseEngine: cfgGet('converseEngine', true) !== false,
-      trustHardening: cfgGet('trustHardening', true) !== false,
-      bondLadder: cfgGet('bondLadder', true) !== false,
       lullFiller: !!cfgGet('lullFiller', false),
       lullPatienceMs: cfgGet('lullPatienceMs', 86400000),
       lullMinGapMs: cfgGet('lullMinGapMs', 86400000),
@@ -2029,12 +3489,10 @@ function __chloeWire(Shell) {
       userModeling: !!cfgGet('userModeling', true),
       embedder: embedLoader.state(),
       idleDeliberation: cfgGet('idleDeliberation', false) !== false,
-      deferredIntents: !!cfgGet('deferredIntents', false),
       attentionManager: cfgGet('attentionManager', true) !== false,
       selfKnowledge: cfgGet('selfKnowledge', true) !== false,
       goalObjects: cfgGet('goalObjects', true) !== false,
       idleConsolidation: cfgGet('idleConsolidation', true) !== false,
-      relationshipTrust: !!cfgGet('relationshipTrust', true),
       ownAffect: !!cfgGet('ownAffect', true),
       proceduralModes: !!cfgGet('proceduralModes', true), procRules: cfgGet('procRules', []),
       hamRadio: !!cfgGet('hamRadio', true),   // ON by default; an explicit stored false still wins (fresh users have no bot id yet, so the band stays quiet until they validate)
@@ -2043,10 +3501,17 @@ function __chloeWire(Shell) {
       image: !!cfgGet('image', false),
       imageQueueMax: cfgGet('imageQueueMax', 8),
       imageQueueDepth: (function () { try { var e = engines[primaryChannel()]; return (e && typeof e.paintDepth === 'function') ? e.paintDepth() : 0; } catch (e2) { return 0; } })(),   // R3 headroom: live queue depth beside the max (room for N more = max - depth; old engines: absent)
+      nativeCapable: (function () { try { var eN = engineFor(primaryChannel()); return !!(eN && typeof eN.cleanPollDraft === 'function' && typeof eN.renderPollResults === 'function'); } catch (e3) { return false; } })(),   // R5: native poll/thread/events/emotes verbs present (old engines: panel degrades loudly)
       imageMemory: !!cfgGet('imageMemory', false),
       imageEnhanceOffer: !!cfgGet('imageEnhanceOffer', false),
       autoMod: !!cfgGet('autoMod', false), autoModRules: cfgGet('autoModRules', []),
       modlogCats: cfgGet('modlogCats', null),   // P11: per-category modlog toggles (null = all on)
+      requireReason: !!cfgGet('requireReason', false),   // R1: reason-required gate echo
+      warnCfg: cfgGet('warnCfg', null),   // R2: warnings config echo (panel Warnings card; absent = defaults)
+      antiRaid: cfgGet('antiRaid', null),   // R3: anti-raid config echo (panel card; absent = defaults)
+      aliasCounts: chanMap(aliasCountFor),   // R4: alias count echo (panel alias UI; absent = none)
+      skillgates: chanMap(skillgateSummaryFor),   // R4
+      front: chanMap(switchFrontFor),   // R7: fronter echo per channel (panel People tile)
       engageMode: cfgGet('engageMode:' + primaryChannel(), cfgGet('engageMode', 'normal')),
       channelLang: cfgGet('channelLang:' + primaryChannel(), null),
       channels: channelList(),
@@ -2057,6 +3522,10 @@ function __chloeWire(Shell) {
       greetPrompt: cfgGet('greetPrompt', null), lullPrompt: cfgGet('lullPrompt', null), checkinPrompt: cfgGet('checkinPrompt', null), recapPrompt: cfgGet('recapPrompt', null),
       newsInContext: !!cfgGet('newsInContext', false),
       newsReview: !!cfgGet('newsReview', false),
+      newsEnrichMeta: cfgGet('newsEnrichMeta', true) !== false,   // v173 (v191: newsDescribeImages removed — by-request only)
+      bgTasks: cfgGet('bgTasks', true) !== false,   // v174
+      docMemory: cfgGet('docMemory', true) !== false,   // v175
+      linkPrefetchWeb: cfgGet('linkPrefetchWeb', false) === true,   // v173
       engageModes: chanMap(function (c) { return cfgGet('engageMode:' + c, cfgGet('engageMode', 'normal')); }),
       chanGates: chanMap(chanGatesFor),
       games: chanMap(gameStatusFor),
@@ -2101,9 +3570,8 @@ function __chloeWire(Shell) {
     ['config.setPersonaAnchor', 'personaAnchor', 'store'], ['config.setDMReplies', 'dmReplies', 'config'],
     ['config.setAckReactions', 'ackReactions', 'patch'], ['config.setSingleParagraph', 'singleParagraph', 'patch'],
     ['config.setToolsEnabled', 'toolsEnabled', 'patch'],
+    ['config.setLinkLookupPrefetch', 'linkLookupPrefetch', 'patch'],
     ['config.setConverseEngine', 'converseEngine', 'patch'],
-    ['config.setTrustHardening', 'trustHardening', 'patch'],
-    ['config.setBondLadder', 'bondLadder', 'patch'],
     ['config.setLullFiller', 'lullFiller', 'patch'], ['config.setCheckins', 'checkins', 'patch'],
     ['config.setReplyReference', 'replyReference', 'patch'], ['config.setCheckinPing', 'checkinPing', 'patch'],
     ['config.setFeedbackLearning', 'feedbackLearning', 'patch'], ['config.setConversationMemory', 'conversationMemory', 'patch'],
@@ -2111,18 +3579,22 @@ function __chloeWire(Shell) {
     ['config.setContradictionAware', 'contradictionAware', 'patch'], ['config.setFactMemory', 'factMemory', 'patch'],
     ['config.setMoodAware', 'moodAware', 'patch'], ['config.setChannelSummary', 'channelSummary', 'patch'],
     ['config.setAdaptivePace', 'adaptivePace', 'patch'], ['config.setWorkingMemory', 'workingMemory', 'patch'],
-    ['config.setIdleDeliberation', 'idleDeliberation', 'patch'], ['config.setDeferredIntents', 'deferredIntents', 'patch'],
+    ['config.setIdleDeliberation', 'idleDeliberation', 'patch'],
     ['config.setAttentionManager', 'attentionManager', 'patch'], ['config.setSelfKnowledge', 'selfKnowledge', 'patch'],
     ['config.setCleanOutput', 'cleanOutput', 'patch'], ['config.setTranslate', 'translate', 'patch'],
     ['config.setUserModeling', 'userModeling', 'patch'], ['config.setEpisodeGraph', 'episodeGraph', 'patch'],
     ['config.setIdleConsolidation', 'idleConsolidation', 'patch'], ['config.setGoalObjects', 'goalObjects', 'patch'],
     ['config.setReflection', 'reflection', 'patch'], ['config.setEpisodicMemory', 'episodicMemory', 'patch'],
-    ['config.setRelationshipTrust', 'relationshipTrust', 'patch'], ['config.setOwnAffect', 'ownAffect', 'patch'],
+    ['config.setOwnAffect', 'ownAffect', 'patch'],
     ['config.setProceduralModes', 'proceduralModes', 'patch'], ['config.setReactionSummon', 'reactionSummon', 'patch'],
     ['config.setVolunteerWhitelistOnly', 'volunteerWhitelistOnly', 'patch'],
     ['config.setHamRadio', 'hamRadio', 'patch'],
     ['config.setNewsInContext', 'newsInContext', 'patch'],
-    ['config.setNewsReview', 'newsReview', 'patch']
+    ['config.setNewsReview', 'newsReview', 'patch'],
+    ['config.setNewsEnrichMeta', 'newsEnrichMeta', 'patch'],   // v173
+    ['config.setLinkPrefetchWeb', 'linkPrefetchWeb', 'patch'],   // v173
+    ['config.setBgTasks', 'bgTasks', 'patch'],   // v174
+    ['config.setDocMemory', 'docMemory', 'patch']   // v175 (patch reaches engine cfg.docMemory; the IDB backend itself is wired at engine build)
   ];
   function dispatchFlagToggle(cmd, args) {
     for (var i = 0; i < FLAG_TOGGLES.length; i++) {
@@ -2522,7 +3994,13 @@ function __chloeWire(Shell) {
             try { nd[String((r && r.channel) || c)] = { byFeed: (r && r.byFeed) || {}, lastRun: (r && r.lastRun) || null, queue: (r && r.queue) || 0 }; } catch (eL) {}
           }, function () {}));
         });
-        return Promise.all(nJobs).then(function () { return { ok: true, value: { diag: nd } }; });
+        var newsPaused = chanMap(function (c) {
+          if (!chanGate(c, 'speak')) return 'Speak is off';
+          if (!chanGate(c, 'read')) return 'Read is off';
+          if (!(engines[c] && engines[c].isRunning && engines[c].isRunning())) return 'bot is stopped';
+          return '';
+        });
+        return Promise.all(nJobs).then(function () { return { ok: true, value: { diag: nd, paused: newsPaused } }; });
       }
       case 'config.updateNewsQueue': case 'config.regenNewsQueue': case 'config.postNewsQueue': case 'config.dropNewsQueue': {
         var qCh = chKeyOf({ channelId: (args && args.channelId) || '' });
@@ -2704,8 +4182,102 @@ function __chloeWire(Shell) {
         cfgSet('autoModRules', clean); patchEngines({ autoModRules: clean });
         return Promise.resolve({ ok: true, value: { count: clean.length, rules: clean } });
       }
+      // Compatibility for older panels. Tab coordination is disabled.
       case 'bridge.status':
-        return Promise.resolve({ ok: true, value: { role: TAB_ROLE, tabId: tabBridge ? tabBridge.tabId : null, bus: !!tabBus, poolSize: cfgGet('poolSize', 0), workers: (tabBridge && TAB_ROLE === 'queen') ? tabBridge.workers() : {} } });
+        return Promise.resolve({ ok: true, value: { role: RUN_MODE, tabMode: RUN_MODE, bus: false, poolSize: 0, workers: {}, exactTokens: cfgGet('exactTokens', true), tokenizer: tokLoader.state(), cleanOutput: cfgGet('cleanOutput', true), translate: cfgGet('translate', true) } });
+      case 'bridge.activateControl':
+        return Promise.resolve({ ok: false, reason: 'Tab coordination is disabled' });
+      case 'gateway.status': {   // S1: transport state (token itself never leaves wiring)
+        var gss = gateway().status(); gss.hasToken = hasToken();
+        return Promise.resolve({ ok: true, value: gss });
+      }
+      case 'gateway.start': {   // S1: open the socket; refuses loudly with no token
+        if (!hasToken()) return Promise.resolve({ ok: false, reason: 'no bot token set — set it from the shell menu first (gateway stays off)' });
+        var gs0 = gateway().status();
+        if (gs0.state === 'open' || gs0.state === 'connecting') { gs0.hasToken = true; return Promise.resolve({ ok: true, value: gs0, note: 'already ' + gs0.state }); }
+        var gs1 = gateway().start(); gs1.hasToken = true;
+        return Promise.resolve({ ok: true, value: gs1 });
+      }
+      case 'gateway.stop': {   // S1: close the socket (idempotent)
+        var gs2 = gateway().stop(); gs2.hasToken = hasToken();
+        return Promise.resolve({ ok: true, value: gs2 });
+      }
+      case 'slash.state': {   // S2: descriptor count + review shapes + last register (no secrets)
+        return Promise.resolve({ ok: true, value: slashState() });
+      }
+      case 'slash.register': {   // S2: dry-run by default; confirm:true performs the PUT
+        return slashRegister(args || {});
+      }
+      case 'slash.queue': {   // S3: live INTERACTION_CREATE queue (peek, no consume, no secrets)
+        return Promise.resolve({ ok: true, value: slashQueueState() });
+      }
+      case 'slash.parse': {   // S3: dry-run parse oldest (or by id) → verb + ephemeral + mod decision, no network
+        var pid = args && args.id ? String(args.id) : null;
+        var gq = gateway();
+        var list = (typeof gq.queueList === 'function') ? gq.queueList() : [];
+        if (!list.length) return Promise.resolve({ ok: false, reason: 'interaction queue is empty — use a slash command in Discord first (control tab must be open)' });
+        var entry = null;
+        if (pid) {
+          for (var pi = 0; pi < list.length; pi++) if (list[pi] && list[pi].data && String(list[pi].data.id) === pid) entry = list[pi];
+          if (!entry) return Promise.resolve({ ok: false, reason: 'no queued interaction with id ' + pid });
+        } else entry = list[0];
+        var pr = slashParseEntry(entry);
+        if (!pr.ok) return Promise.resolve({ ok: false, reason: pr.reason, value: pr.value || null });
+        return Promise.resolve({ ok: true, value: pr.value });
+      }
+      case 'slash.ack': {   // S3: defer oldest (or by id) via type-5 callback; consumes the queue entry
+        if (!hasToken()) return Promise.resolve({ ok: false, reason: 'no bot token set — set it from the shell menu first (nothing sent)' });
+        var aid = args && args.id ? String(args.id) : null;
+        var gq2 = gateway();
+        var took = (typeof gq2.queueTake === 'function') ? gq2.queueTake(aid) : null;
+        if (!took) {
+          var l2 = (typeof gq2.queueList === 'function') ? gq2.queueList() : [];
+          if (!l2.length) return Promise.resolve({ ok: false, reason: 'interaction queue is empty — nothing to ack' });
+          return Promise.resolve({ ok: false, reason: aid ? ('no queued interaction with id ' + aid) : 'interaction queue is empty' });
+        }
+        var pa = slashParseInteraction(took.data);
+        var eph = false, aname = null, isComp = took.data && took.data.type === 3;
+        if (pa.ok) { eph = slashEphemeral(pa.value.name); aname = pa.value.name; }
+        else if (isComp) {
+          var pac = slashParseComponent(took.data);
+          if (pac.ok) { eph = slashEphemeral(pac.value.name); aname = pac.value.name; }
+        }
+        var deferFn = isComp ? interactionDeferComponent : interactionDefer;
+        return deferFn(took.data.id, took.data.token, eph).then(function () {
+          pendingSlash[String(took.data.id)] = { at: Date.now(), data: took.data, ephemeral: eph, name: aname };
+          trace('slash', 'deferred interaction ' + took.data.id + ' (' + (aname || '?') + (eph ? ', ephemeral' : '') + (isComp ? ', component' : '') + ')');
+          return { ok: true, value: { id: String(took.data.id), name: aname, ephemeral: eph, kind: isComp ? 'component' : 'slash' } };
+        }, function (e) { return { ok: false, reason: 'defer failed: ' + ((e && e.message) || e) }; });
+      }
+      case 'slash.respond': {   // S3: dry-run maps oldest (or by id) → verb + would-edit; confirm:true runs + webhook-edits
+        var rid = args && args.id ? String(args.id) : null;
+        var confirm = !!(args && args.confirm);
+        var gq3 = gateway();
+        var pend = rid && pendingSlash[rid] ? pendingSlash[rid] : null;
+        var srcEntry = null;
+        if (pend) srcEntry = { data: pend.data };
+        else {
+          var l3 = (typeof gq3.queueList === 'function') ? gq3.queueList() : [];
+          if (!l3.length && !pend) return Promise.resolve({ ok: false, reason: 'nothing pending — ack an interaction first (slash.ack), then respond' });
+          if (rid) {
+            for (var ri = 0; ri < l3.length; ri++) if (l3[ri] && l3[ri].data && String(l3[ri].data.id) === rid) srcEntry = l3[ri];
+            if (!srcEntry) return Promise.resolve({ ok: false, reason: 'no queued or pending interaction with id ' + rid });
+          } else srcEntry = l3[0];
+        }
+        var prr = slashParseEntry(srcEntry);
+        if (!prr.ok) return Promise.resolve({ ok: false, reason: prr.reason, value: prr.value || null });
+        var v = prr.value;
+        if (!confirm) {
+          var dryVal = { id: v.interactionId, cmd: v.cmd, rawArgs: v.rawArgs, ephemeral: v.ephemeral,
+              modOnly: v.modOnly, channelId: v.channelId, userId: v.userId,
+              note: 'dry run — no callback, no verb run, no webhook edit. Re-run with confirm:true to run + edit.' };
+          if (v.kind === 'component') { dryVal.kind = 'component'; dryVal.customId = v.customId; dryVal.messageId = v.messageId; }
+          return Promise.resolve({ ok: true, dryRun: true, value: dryVal });
+        }
+        if (!hasToken()) return Promise.resolve({ ok: false, reason: 'no bot token set — set it from the shell menu first (nothing sent)' });
+        // confirm:true — shared defer+run+edit core (v193; same path the gateway auto-responder uses)
+        return slashRespondEntry(srcEntry);
+      }
       case 'config.setGate': {
         var GKEYS = { emoji: true, pings: false, everyone: false, links: false, channelLinks: false };
         var gk = String((args && args.key) || '');
@@ -2724,10 +4296,111 @@ function __chloeWire(Shell) {
         cfgSet('modlogCats', __mlc); patchEngines({ modlogCats: __mlc });
         return Promise.resolve({ ok: true, value: { key: __mk, on: __mon, modlogCats: __mlc } });
       }
+      case 'config.setRequireReason': {   // R1: reason-required gate (panel Moderation checkbox; default off)
+        if (!args || typeof args.on !== 'boolean') return Promise.resolve({ ok: false, reason: 'requireReason must be a boolean' });
+        var __rr = args.on;
+        cfgSet('requireReason', __rr); patchEngines({ requireReason: __rr });
+        return Promise.resolve({ ok: true, value: { requireReason: __rr } });
+      }
+      case 'warn.setCfg': {   // R2: warnings config (panel Warnings card + chat warnings knobs; strict patch)
+        var eW = engineFor(args && args.channelId); if (!eW) return Promise.resolve({ ok: false, reason: 'no channel' });
+        var rW = eW.setWarnCfg((args && args.patch) || {});
+        if (!rW.ok) return Promise.resolve(rW);
+        cfgSet('warnCfg', rW.value.warnCfg); patchEngines({ warnCfg: rW.value.warnCfg });
+        return Promise.resolve({ ok: true, value: { warnCfg: rW.value.warnCfg } });
+      }
+      case 'warn.actions': {   // R2: per-channel threshold list/add/del (store-direct, no cfg fan-out)
+        var eW2 = engineFor(args && args.channelId); if (!eW2) return Promise.resolve({ ok: false, reason: 'no channel' });
+        var opW = String((args && args.op) || 'list').toLowerCase();
+        if (opW === 'add') return eW2.addWarnAction({ points: args && args.points, action: args && args.action, durationMs: (args && args.durationMs) != null ? args.durationMs : null });
+        if (opW === 'del' || opW === 'delete' || opW === 'remove') return eW2.delWarnAction(args && args.n);
+        return eW2.getWarnActions();
+      }
+      case 'warn.list': {   // R2: read-only Warnings card payload (warnCfg + actions, + summary when userId given)
+        var eW3 = engineFor(args && args.channelId); if (!eW3) return Promise.resolve({ ok: false, reason: 'no channel' });
+        return eW3.getWarnActions().then(function (arW) {
+          var payloadW = { warnCfg: (typeof eW3.warnCfgState === 'function' ? eW3.warnCfgState() : null), actions: (arW && arW.ok && Array.isArray(arW.value)) ? arW.value : [] };
+          if (args && args.userId) return eW3.warnSummary(String(args.userId)).then(function (wsW) { payloadW.summary = wsW; return { ok: true, value: payloadW }; });
+          return { ok: true, value: payloadW };
+        });
+      }
+      case 'config.setAntiRaid': {   // R3: anti-raid config (panel card + chat antiraid knobs; strict patch)
+        var eA = engineFor(args && args.channelId); if (!eA) return Promise.resolve({ ok: false, reason: 'no channel' });
+        var rA = eA.setAntiRaid((args && args.patch) || {});
+        if (!rA.ok) return Promise.resolve(rA);
+        cfgSet('antiRaid', rA.value.antiRaid); patchEngines({ antiRaid: rA.value.antiRaid });
+        return Promise.resolve({ ok: true, value: { antiRaid: rA.value.antiRaid } });
+      }
+      case 'antiraid.get': {   // R3: read-only anti-raid card payload (config + active tempbans)
+        var eA2 = engineFor(args && args.channelId); if (!eA2) return Promise.resolve({ ok: false, reason: 'no channel' });
+        return eA2.tempbanSummary().then(function (tl) {
+          return { ok: true, value: { antiRaid: (typeof eA2.antiRaidState === 'function' ? eA2.antiRaidState() : null), tempbans: tl || [] } };
+        });
+      }
+      case 'clean.run': {   // R3: clean / clean preview through the same engine path as chat
+        var eC = engineFor(args && args.channelId); if (!eC) return Promise.resolve({ ok: false, reason: 'no channel' });
+        var rawC = String((args && args.rawArgs) || '').trim();
+        var botsC = !!(args && args.bots);
+        var tidC = (args && args.targetId) ? String(args.targetId) : null;
+        if (tidC && botsC) return Promise.resolve({ ok: false, reason: 'pick a user or bots, not both' });
+        var prC = eC.parseCleanArgs(rawC);
+        if (!prC.ok) return Promise.resolve(prC);
+        prC.spec.bots = botsC;
+        if (tidC) prC.spec.targetId = tidC;
+        return eC.runClean({ spec: prC.spec, preview: !!(args && args.preview), byModId: 'panel' });
+      }
+      case 'alias.list': {   // R4: read-only alias map + count echo (panel Skills/alias UI; chat uses `alias`)
+        var eAl = engineFor(args && args.channelId); if (!eAl) return Promise.resolve({ ok: false, reason: 'no channel' });
+        return eAl.getAliases().then(function (ar) {
+          var map = (ar && ar.ok && ar.value) ? ar.value : {};
+          return { ok: true, value: { aliases: map, count: Object.keys(map).length } };
+        });
+      }
+      case 'alias.add': {   // R4: panel alias add (same guards as chat; byModId panel)
+        var eAa = engineFor(args && args.channelId); if (!eAa) return Promise.resolve({ ok: false, reason: 'no channel' });
+        return eAa.addAlias(args && args.name, args && args.expansion, 'panel').then(function (r) {
+          if (!r.ok) return r;
+          return eAa.getAliases().then(function (ar) { return { ok: true, value: { alias: r.value, count: Object.keys((ar && ar.ok && ar.value) || {}).length } }; });
+        });
+      }
+      case 'alias.del': {   // R4: panel alias del
+        var eAd = engineFor(args && args.channelId); if (!eAd) return Promise.resolve({ ok: false, reason: 'no channel' });
+        return eAd.delAlias(args && args.name, 'panel');
+      }
+      case 'skillgate.get': {   // R4: read-only Skills tile payload (gates + custom records + builtin disabled + beats echo)
+        var eSg = engineFor(args && args.channelId); if (!eSg) return Promise.resolve({ ok: false, reason: 'no channel' });
+        return eSg.getSkillGates().then(function (gr) {
+          var gates = (gr && gr.ok && gr.value) ? gr.value : { skills: {}, groups: {} };
+          return eSg.getSkills().then(function (custom) {
+            return eSg.beatsListAck().then(function (bl) {
+              return { ok: true, value: { gates: gates, custom: custom || [], beats: (bl && bl.ok) ? bl.value : '' } };
+            });
+          });
+        });
+      }
+      case 'skillgate.set': {   // R4: panel skill-gate mutations (op: enable|mode|group|gate; same guards as chat)
+        var eSs = engineFor(args && args.channelId); if (!eSs) return Promise.resolve({ ok: false, reason: 'no channel' });
+        var opS = String((args && args.op) || '').toLowerCase();
+        if (opS === 'enable') return eSs.setSkillEnabled(args && args.name, !!(args && args.on), 'panel');
+        if (opS === 'mode') return eSs.setSkillMode(args && args.name, args && args.mode, 'panel');
+        if (opS === 'group') return eSs.setSkillGroup(args && args.name, args && args.group, 'panel');
+        if (opS === 'gate') return eSs.setGroupGate(args && args.group, args && args.kind, args && args.id, !!(args && args.add), 'panel');
+        return Promise.resolve({ ok: false, reason: 'op must be enable|mode|group|gate' });
+      }
+      case 'beats.run': {   // R4: panel Run-Now (mark-due; next poll fires through the existing path)
+        var eBr = engineFor(args && args.channelId); if (!eBr) return Promise.resolve({ ok: false, reason: 'no channel' });
+        return eBr.runBeatNow(args && args.id);
+      }
+      case 'switch.get': {   // R7: read-only switch payload (front + log + voice; panel People tile)
+        var eSw = engineFor(args && args.channelId); if (!eSw) return Promise.resolve({ ok: false, reason: 'no channel' });
+        return eSw.getSwitch().then(function (st) {
+          return { ok: true, value: { front: st.front, log: (st.log || []).slice(-10).reverse(), voice: st.voice, logTotal: (st.log || []).length } };
+        });
+      }
       case 'config.setTimeAware':
-        { var ta = !!(args && args.on); cfgSet('timeAware', ta);
+        { var taW = !!(args && args.on); cfgSet('timeAware', taW);
           if (args && args.offsetMins != null && isFinite(args.offsetMins)) cfgSet('timezoneOffsetMins', Math.max(-840, Math.min(840, Math.round(args.offsetMins))));
-          patchEngines({ timeAware: ta, timezoneOffsetMins: cfgGet('timezoneOffsetMins', 0) }); return Promise.resolve({ ok: true, value: { timeAware: ta, timezoneOffsetMins: cfgGet('timezoneOffsetMins', 0) } }); }
+          patchEngines({ timeAware: taW, timezoneOffsetMins: cfgGet('timezoneOffsetMins', 0) }); return Promise.resolve({ ok: true, value: { timeAware: taW, timezoneOffsetMins: cfgGet('timezoneOffsetMins', 0) } }); }
       case 'config.setUserLang':
         { var ulE = engineFor(args && args.channelId); if (!ulE) return Promise.resolve({ ok: false, reason: 'no channel' }); return ulE.setUserLang(args && args.id, (args && args.lang) || null).then(function (v) { return { ok: true, value: { lang: v } }; }); }
       case 'config.setDeviceTime':
@@ -2771,29 +4444,28 @@ function __chloeWire(Shell) {
         return transport.openDM(duid).then(function (dmId) {
           if (!dmId) return { ok: false, reason: 'could not open a DM (the bot must share a server with the user, and the user must allow DMs)' };
           recordDMSession(dmId, duid, (args && args.name) || '');
-          if (cfgGet('dmReplies', true)) applyConfigChange();   // start polling the new DM
+          if (cfgGet('dmReplies', true)) startDmEngine(dmId);   // v189: targeted start (was full stop/rebuild of every engine)
           var greeting = (args && args.message);
-          if (greeting) return transport.sendMessage(dmId, String(greeting)).then(function () { return { ok: true, value: { dmChannelId: dmId, sent: true } }; });
+          if (greeting) return transport.sendMessage(dmId, String(greeting)).then(function () { return { ok: true, value: { dmChannelId: dmId, sent: true } }; }, function (e) { return { ok: true, value: { dmChannelId: dmId, sent: false, sendError: dmOpenErrReason(e) } }; });   // v186: DM opened but greeting refused (50007 DMs-closed etc.) — say so, don't fail the open
           return { ok: true, value: { dmChannelId: dmId } };
         }, function (e) { return { ok: false, reason: 'openDM failed: ' + (e && e.message) }; });
       }
       case 'dm.list':
-        return Promise.resolve({ ok: true, value: { dmReplies: !!cfgGet('dmReplies', true), sessions: dmSessions() } });
+        return Promise.resolve({ ok: true, value: { dmReplies: !!cfgGet('dmReplies', true), sessions: dmSessions(), declared: declaredDmChannels() } });   // v184: +declared (People DM list renders declared from status; sessions here carry owner names)
       case 'dm.forget': {
         var fch = String((args && args.dmChannelId) || '').trim();
         var s = dmSessions(); if (fch && s[fch]) { delete s[fch]; cfgSet('dmSessions', s); applyConfigChange(); }
         return Promise.resolve({ ok: true, value: { sessions: dmSessions() } });
       }
       case 'config.setPoolSize':
-        { var ps = Math.max(0, Math.min(10, parseInt((args && args.size), 10) || 0)); cfgSet('poolSize', ps); return Promise.resolve({ ok: true, value: { poolSize: ps } }); }
       case 'bridge.spawn':
-        { if (TAB_ROLE !== 'queen') return Promise.resolve({ ok: false, reason: 'only the queen spawns workers' }); return Promise.resolve(spawnWorker()); }
       case 'bridge.shutdown':
-        { if (!tabBridge || TAB_ROLE !== 'queen') return Promise.resolve({ ok: false, reason: 'no bridge / not the queen' }); tabBridge.shutdownWorker(String((args && args.id) || '')); return Promise.resolve({ ok: true, value: { id: (args && args.id) || null } }); }
+        return Promise.resolve({ ok: false, reason: 'Tab coordination is disabled' });
       case 'diag':
         { var snap = statusSnapshot(); try { if (snap && snap.operatorNote) snap.operatorNote = scrubPII(snap.operatorNote); } catch (e) {} console.log('[chloe] diag', snap); return Promise.resolve({ ok: true, value: snap }); }   // scrub any PII the operator may have pasted into the note
+      case 'diag.discord': return Promise.resolve({ ok: true, value: postSnapshot() });
       case 'diag.trace':
-        { var tr = traceRing.slice().concat([{ t: Date.now(), tag: 'link', msg: 'control-link: last=' + (linkStats.lastCmd || 'none') + ' ' + (linkStats.lastOutcome || '') + (linkStats.lastMs != null ? ' ' + linkStats.lastMs + 'ms' : '') + (linkStats.inflight ? (' | inflight=' + linkStats.inflight.cmd) : '') + ' | counts=' + JSON.stringify(linkStats.counts) }]);
+        { var tr = traceRing.slice().concat([{ t: Date.now(), tag: 'discord', msg: JSON.stringify(postSnapshot()) }, { t: Date.now(), tag: 'link', msg: 'control-link: last=' + (linkStats.lastCmd || 'none') + ' ' + (linkStats.lastOutcome || '') + (linkStats.lastMs != null ? ' ' + linkStats.lastMs + 'ms' : '') + (linkStats.inflight ? (' | inflight=' + linkStats.inflight.cmd) : '') + ' | counts=' + JSON.stringify(linkStats.counts) }]);
           // Defense-in-depth: redact PII from every trace line before it leaves the engine (errBrief already keeps HTTP
           // bodies code-only, but a future trace could carry an IP/email/locale — this is the last gate before clipboard).
           var scrubbed = tr.map(function (e) { return { t: e.t, tag: e.tag, msg: scrubPII(e.msg) }; });
@@ -2804,7 +4476,7 @@ function __chloeWire(Shell) {
           return Promise.resolve({ ok: true, value: scrubbedErrs }); }
       case 'token.prompt':    promptToken(); return Promise.resolve({ ok: true, value: { hasToken: hasToken() } });
       case 'token.validate':  return validate();
-      case 'start':           { if (TAB_ROLE === 'worker') return Promise.resolve({ ok: false, reason: 'this tab is a worker \u2014 the engine (and the Discord transport) runs only in the queen tab' }); var es1 = ensureEngines(); if (!es1.length) return Promise.resolve({ ok: false, reason: 'no channel set' }); es1.forEach(function (e) { e.start(); }); cfgSet('autoResume', true); return Promise.resolve({ ok: true, value: statusSnapshot() }); }
+      case 'start':           return startEngines();   // v194: re-validates a missing bot identity first (factory-reset fallout fix)
       case 'stop':            eachEngine(function (e) { e.stop(); }); cfgSet('autoResume', false); return Promise.resolve({ ok: true, value: statusSnapshot() });
       case 'poll.once':       { var e2 = engineFor(args && args.channelId); if (!e2) return Promise.resolve({ ok: false, reason: 'no channel set' }); var pk = 'poll:' + (args && args.channelId); if (pollInflight[pk]) return pollInflight[pk].then(function (s) { return { ok: true, value: s, coalesced: true }; }); var pp = e2.pollOnce(); pollInflight[pk] = pp; return pp.then(function (s) { delete pollInflight[pk]; return { ok: true, value: s }; }, function (err) { delete pollInflight[pk]; return { ok: false, reason: (err && err.message) || 'poll failed' }; }); }
       case 'roster.get':      { var e3 = engineFor(args && args.channelId); if (!e3) return Promise.resolve({ ok: true, value: [] }); return e3.getRoster().then(function (r) { return { ok: true, value: r }; }); }
@@ -2819,7 +4491,43 @@ function __chloeWire(Shell) {
       case 'ring.get':        { var e4 = engineFor(args && args.channelId); if (!e4) return Promise.resolve({ ok: true, value: [] }); return e4.getSpeakerRing().then(function (r) { return { ok: true, value: r }; }); }
       case 'reset':           return resetState(true).then(function () { return { ok: true }; });
       case 'factory-reset':   return factoryReset();
-      case 'export-state':    try { return Promise.resolve({ ok: true, value: exportState() }); } catch (eX) { return Promise.resolve({ ok: false, reason: 'export failed: ' + ((eX && eX.message) || eX) }); }
+      case 'storage.report':  return storageReport();
+      case 'storage.gc':      return storageGc(String((args && args.action) || ''), args || {});
+      case 'agent.protocol': {   // v177: MCP-style tools/list analogue — the live verb catalogue from any channel engine (contract is channel-wide)
+        var apEngines = ensureEngines(); var ap0 = apEngines[0];
+        if (!ap0 || typeof ap0.agentProtocol !== 'function') return Promise.resolve({ ok: false, reason: 'no live engine — start Chloe first' });
+        var ap = ap0.agentProtocol(); ap.bundleVersion = VERSION; ap.channels = apEngines.length;
+        return Promise.resolve({ ok: true, value: ap });
+      }
+      case 'agent.events': {   // v177: merged agent-bus rings across channels (verb/counts only — engines never put message text on the bus)
+        var aeLim = Math.max(1, Math.min(500, Number((args && args.limit) || 200)));
+        var aeAll = [];
+        channelList().forEach(function (cc) { var en = engines[cc]; if (en && typeof en.agentEvents === 'function') en.agentEvents(0, 500).forEach(function (ev) { ev.channel = cc; aeAll.push(ev); }); });
+        aeAll.sort(function (x, y) { return (x.at || 0) - (y.at || 0) || (x.seq || 0) - (y.seq || 0); });
+        return Promise.resolve({ ok: true, value: aeAll.slice(-aeLim) });
+      }
+      case 'bgtask.list': {   // v178 panel inspector (operator tab): per-channel background jobs, channel-tagged
+        var blAll = [];
+        return Promise.all(channelList().map(function (cc) {
+          var en = engines[cc];
+          if (!en || typeof en.bgTaskList !== 'function') return Promise.resolve(null);
+          return en.bgTaskList().then(function (r) { (r.list || []).forEach(function (t) { t.channelId = cc; blAll.push(t); }); }, function () {});
+        })).then(function () { return { ok: true, value: blAll }; });
+      }
+      case 'bgtask.step': { var bsEng = engineFor(args && args.channelId); if (!bsEng) return Promise.resolve({ ok: false, reason: 'no engine for channel' }); return Promise.resolve(bsEng.processBgTasks()).then(function (v) { return { ok: true, value: v }; }); }   // v178: advance one poll-step now (Threedog-style advance-time)
+      case 'bgtask.cancel': { var bcEng = engineFor(args && args.channelId); if (!bcEng) return Promise.resolve({ ok: false, reason: 'no engine for channel' }); return Promise.resolve(bcEng.cancelBgTask(String((args && args.id) || ''), null, true)).then(function (v) { return { ok: !!(v && v.ok), value: v }; }); }   // v178: operator override (control tab only)
+      case 'export-state':    // v176: async now — the IndexedDB doc store rides along (newest 5000 docs); IDB unavailable degrades to the classic GM-only export, never blocks it
+        try {
+          var snap0 = exportState();
+          return DOC_STORE_IDB.listAll(5000).then(function (docs) {
+            snap0.docs = docs;
+            return DOC_STORE_IDB.countAll().then(function (tot) {
+              snap0._docsTotal = tot;
+              if (tot > docs.length) snap0._docsTruncated = true;
+              return { ok: true, value: snap0 };
+            }, function () { return { ok: true, value: snap0 }; });
+          }, function () { return { ok: true, value: snap0 }; });
+        } catch (eX) { return Promise.resolve({ ok: false, reason: 'export failed: ' + ((eX && eX.message) || eX) }); }
       case 'import-state':    return importState(args && args.data);
       // ---- T3 moderation: trusted (panel) actions + mod-list management ----
       case 'mod.action': {
@@ -3175,23 +4883,6 @@ function __chloeWire(Shell) {
     // capture/refresh the control page window so the engine can call its brain
     if (!pageSource) trace('link', 'control page connected from ' + ev.origin);
     pageSource = ev.source; pageOrigin = ev.origin;
-    // Self-heal a mis-captured tab: receiving a page message means THIS tab hosts a generator panel a
-    // user is actively using — a real control surface, not a background-spawned worker. If it somehow
-    // booted as a worker (e.g. a stale '#chloe-worker' left in the URL by an older build), shed that
-    // role: strip the hash and stand for the queen election so the engine can actually run here.
-    if (TAB_ROLE === 'worker' && !workerSelfHealTried) {
-      workerSelfHealTried = true;
-      try { if (/chloe-worker/.test(location.hash || '')) history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
-      // Contest the election. onPromote flips TAB_ROLE to 'queen' if this tab wins (no live queen);
-      // if a real queen exists this stays a worker, but at least the stale URL hash is cleaned so a
-      // future reload doesn't boot as a worker again.
-      try {
-        if (tabBridge && typeof tabBridge.standForQueen === 'function') tabBridge.standForQueen();
-        else { TAB_ROLE = 'queen'; }   // no bus/bridge (single-tab) — just reclaim
-      } catch (e) {}
-      trace('bridge', 'a panel is attached to a worker-roled tab — cleaned stale worker hash and contested the queen election');
-      bLog('[chloe-bridge] this tab hosts the control panel but had a stale worker role; reclaiming.');
-    }
     if (d.kind === 'callres') { var cb = callPending.get(d.nonce); if (cb) { callPending.delete(d.nonce); cb(d); } return; }
     if (d.kind !== 'req') return;
     var nonce = d.nonce, source = ev.source, origin = ev.origin;
@@ -3211,97 +4902,9 @@ function __chloeWire(Shell) {
       .catch(function (err) { var ms2 = Date.now() - linkAt; linkStats.lastCmd = d.cmd; linkStats.lastAt = linkAt; linkStats.lastMs = ms2; linkStats.lastOutcome = 'replied-error'; linkStats.inflight = null; linkTraceSlow(d.cmd, ms2, 'replied-error'); traceErr('dispatch', '"' + d.cmd + '" failed: ' + String(err && err.message || err)); sendRes(source, origin, { __chloe: 1, kind: 'res', nonce: nonce, ok: false, reason: String(err && err.message || err) }); });
   }
 
-  // ---- D1: tab bridge (queen/worker) ---------------------------------------------------
-  // Same-origin BroadcastChannel between userscript instances; GM value-change events as the
-  // fallback bus (script-scoped, so it also survives exotic sandboxing). The bus token lives in
-  // GM storage — page code on perchance.org cannot read it, so only our tabs can speak.
-  function makeBroadcastBus() {
-    if (typeof BroadcastChannel === 'undefined') return null;
-    try {
-      var ch = new BroadcastChannel('chloe_bridge_v1');
-      return { post: function (e) { ch.postMessage(e); }, onMessage: function (fn) { ch.onmessage = function (ev) { fn(ev.data); }; } };
-    } catch (e) { return null; }
-  }
-  function makeGmBus() {
-    if (typeof GM_addValueChangeListener !== 'function') return null;
-    var KEY = NS + 'bus:frame', fn = null;
-    GM_addValueChangeListener(KEY, function (name, oldV, newV, remote) { if (remote && newV && newV.env && fn) fn(newV.env); });
-    return { post: function (e) { GM_setValue(KEY, { n: Date.now() + Math.random(), env: e }); }, onMessage: function (f) { fn = f; } };
-  }
-  var busToken = GM_getValue(NS + 'bus:token', null);
-  if (!busToken) { busToken = Math.random().toString(36).slice(2) + Date.now().toString(36); GM_setValue(NS + 'bus:token', busToken); }
-  var tabBus = makeBroadcastBus() || makeGmBus();
-  var tabBridge = null;
-  // D6: the queen lease — the single source of truth for "who is queen" during failover.
-  var queenLease = {
-    get: function () { var v = GM_getValue(NS + 'queen:lease', null); if (v == null) return Promise.resolve(null); try { return Promise.resolve(JSON.parse(v)); } catch (e) { return Promise.resolve(null); } },
-    set: function (v) { GM_setValue(NS + 'queen:lease', JSON.stringify(v)); return Promise.resolve(true); }
-  };
-  if (tabBus && typeof ChloeTabBridge !== 'undefined') {
-    tabBridge = ChloeTabBridge.createTabBridge({
-      role: TAB_ROLE, token: busToken, bus: tabBus,
-      lease: queenLease,
-      queenDeadAfterMs: cfgGet('queenDeadAfterMs', 90000),
-      poolTarget: function () { return cfgGet('poolSize', 0) | 0; },   // D7: 0 = manual-only (default)
-      doSpawn: function () { var r = spawnWorker(); return !!(r && r.ok); },
-      capable: function () { return !!pageSource; },   // can this tab actually run a brain job (has a linked control page)?
-      spawnBackoffMs: cfgGet('spawnBackoffMs', 20000),
-      log: function (m) { trace('bridge', m); },
-      onWorkerJoin: function (id) { trace('bridge', 'worker joined: ' + id); },
-      onWorkerLost: function (id, why) { trace('bridge', 'worker lost: ' + id + ' (' + why + ')'); },
-      onShutdown: function () { try { window.close(); } catch (e) { trace('bridge', 'self-close blocked'); } },
-      // D6: this tab won the election after the queen tab died.
-      onPromote: function () {
-        TAB_ROLE = 'queen';
-        try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
-        trace('bridge', 'PROMOTED to queen' + (cfgGet('autoResume', false) ? ' \u2014 resuming the engine(s)' : ''));
-        bLog('[chloe-bridge] this tab was promoted to QUEEN (the previous queen tab went silent).');
-        if (cfgGet('autoResume', false)) { try { ensureEngines().forEach(function (e) { e.start(); }); } catch (e) { trace('bridge', 'auto-resume failed: ' + (e && e.message)); } }
-      },
-      // D6: a lease conflict said another tab is queen — stand down completely.
-      onDemote: function () {
-        TAB_ROLE = 'worker';
-        eachEngine(function (e) { e.stop(); });
-        // NOTE: we deliberately do NOT write location.hash here. Role is in-memory state. Stamping
-        // '#chloe-worker' into the URL is sticky (TAB_ROLE is read from the hash at load), so it would
-        // permanently convert an ordinary perchance tab — or the Chloe generator itself — into a worker
-        // that can never start the engine. That mis-capture made the bot look dead/"not detected".
-        trace('bridge', 'demoted to worker (another queen holds the lease); engines stopped');
-      }
-    });
-    // Every tab registers job handlers: a worker serves them now; a queen may be demoted later
-    // (sleep/wake revival) and must be able to serve them then.
-    tabBridge.onJob('echo', function (args) { return Promise.resolve(args == null ? null : args); });
-    tabBridge.onJob('brain', function (p) {
-      p = p || {};
-      // If this worker has no control page, REJECT so the queen's dispatchJob fallback runs the call
-      // on a page-having tab. Resolving {ok:false} here would look like a successful empty answer and
-      // the reply/paint would be silently dropped.
-      if (!pageSource) return Promise.reject(new Error('worker has no control page'));
-      return callPage(String(p.kind || 'respond'), p.args || {}, p.timeoutMs || 40000).then(function (res) {
-        if (res && res.ok === false && /no control page/.test(String(res.reason || ''))) throw new Error('worker lost its control page');
-        return res;
-      });
-    });
-    tabBridge.start();
-    // A closing tab says goodbye so peers drop its row now instead of holding it to the
-    // heartbeat reap (45s of ghost worker otherwise). Guarded: the build smoke test and
-    // headless harnesses stub window without addEventListener.
-    try { if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('beforeunload', function () { try { tabBridge.broadcast('bye'); } catch (e) {} }); } catch (e) {}
-    tickTimer = setInterval(function () { tabBridge.tick(); }, 5000);   // host-driven time; the queen tab is the foreground tab
-  } else {
-    trace('bridge', 'no bus available (BroadcastChannel + GM listener both missing) \u2014 single-tab mode');
-  }
-  helloTimer = setInterval(function () { try { pushEvent('hello', { version: VERSION, role: TAB_ROLE, at: Date.now(), running: (function () { try { var es = ensureEngines(); for (var i = 0; i < es.length; i++) { if (es[i].isRunning && es[i].isRunning()) return true; } return false; } catch (e) { return null; } })(), link: linkSnapshot() }); } catch (e) {} }, 15000);
-  function spawnWorker() {
-    var url = location.href.split('#')[0] + '#chloe-worker';
-    try { GM_openInTab(url, { active: false, insert: true }); return { ok: true, value: { url: url } }; }
-    catch (e) {
-      try { window.open(url, '_blank'); return { ok: true, value: { url: url, via: 'window.open' } }; }
-      catch (e2) { return { ok: false, reason: 'could not open a tab (popup blocked?)' }; }
-    }
-  }
-
+  function onTabPageHide(ev) { if (!ev.persisted) shutdown(); }
+  try { window.addEventListener('pagehide', onTabPageHide); } catch (e) {}
+  helloTimer = setInterval(function () { try { pushEvent('hello', { version: VERSION, role: RUN_MODE, at: Date.now(), running: (function () { try { var es = ensureEngines(); for (var i = 0; i < es.length; i++) { if (es[i].isRunning && es[i].isRunning()) return true; } return false; } catch (e) { return null; } })(), link: linkSnapshot() }); } catch (e) {} }, 15000);
   // ---- menu (fallback / token entry; token must be set in the trusted surface) --------
   function promptToken() {
     var t = prompt('Paste the BOT token (Developer Portal > Bot). Stored in this browser only.');
@@ -3328,8 +4931,9 @@ function __chloeWire(Shell) {
           // re-records on the next pass (a stale `!chloe timers` line until then is cosmetic) and
           // kept card pointers avoid orphaning the live Discord card — dangle-safe anyway via 404→fresh.
           ['cursor:' + ch, 'roster:index', 'speaker:ring:' + ch, 'rhythm:' + ch, 'mood:' + ch,
-           'intent:' + ch, 'reminders:' + ch, 'afk:' + ch, 'highlights:' + ch, 'quotes:' + ch, 'karma:' + ch, 'starboard:' + ch, 'reports:' + ch, 'counting:' + ch, 'giveaway:' + ch, 'ticket:' + ch, 'quip:' + ch, 'blather:' + ch, 'airlock:' + ch, 'reacttally:' + ch, 'watch:' + ch,
+           'intent:' + ch, 'reminders:' + ch, 'afk:' + ch, 'highlights:' + ch, 'quotes:' + ch, 'karma:' + ch, 'starboard:' + ch, 'reports:' + ch, 'counting:' + ch, 'giveaway:' + ch, 'tempban:' + ch, 'ticket:' + ch, 'quip:' + ch, 'blather:' + ch, 'airlock:' + ch, 'reacttally:' + ch, 'watch:' + ch, 'alias:' + ch, 'skillgate:' + ch, 'switch:' + ch,   // R4: alias map + skill gates reset with the channel
            'quarantine:afk:' + ch, 'quarantine:highlights:' + ch, 'quarantine:quotes:' + ch, 'quarantine:karma:' + ch, 'quarantine:starboard:' + ch, 'quarantine:reports:' + ch, 'quarantine:counting:' + ch, 'quarantine:giveaway:' + ch, 'quarantine:ticket:' + ch, 'quarantine:quip:' + ch, 'quarantine:blather:' + ch, 'quarantine:airlock:' + ch, 'quarantine:watch:' + ch,
+           'quarantine:alias:' + ch, 'quarantine:skillgate:' + ch,   // R4: quarantine blobs are transient diagnostics, never kept
            'abuse:' + ch,
            'lull:' + ch, 'checkins:' + ch, 'beats:lastrun:' + ch, 'selfintents:' + ch, 'ownlines:' + ch, 'feedback:' + ch, 'todos:' + ch, 'skills:' + ch, 'arch:index:' + ch,
            'games:' + ch, 'wordle:' + ch, 'wordlestats:' + ch,
@@ -3352,12 +4956,20 @@ function __chloeWire(Shell) {
     var frChannels = channelList();
     // First do the standard state reset (partitions, cursors, rings...)
     return resetState(true).then(function () {
+      // v176: the IndexedDB doc store is NOT GM storage — a factory reset must wipe it explicitly
+      // (Reset state deliberately keeps memory, docs included; factory reset keeps nothing but the token).
+      return DOC_STORE_IDB.clearAll().then(function (n) {
+        bLog('[chloe] factory reset: cleared ' + n + ' saved doc(s) from the IndexedDB doc store.');
+      }, function (e) {
+        bLog('[chloe] factory reset: doc-store clear failed (' + ((e && e.message) || e) + ') — IndexedDB unavailable here.');
+      });
+    }).then(function () {
       // Then wipe all cfg keys except the token (keeps the bot connected).
       // R6 rotate-45: this used to be a private second copy of BACKUP_CFG_KEYS
       // (they had already drifted by 7 legacy/notice keys); now it derives from
       // the single source of truth plus the reset-only extras, so the two can
       // never drift apart — same wiped set as before, verified headless.
-      var keep = ['token'];
+      var keep = ['token', 'botUserId', 'botName'];   // v194: + bot identity (public, derivable from the token) — wiping it started the engines deaf to @mentions
       var allCfg = BACKUP_CFG_KEYS.concat(['noticeMsgId', 'noticePinned', 'gateEmoji', 'gatePings', 'gateEveryone', 'gateLinks', 'gateChannelLinks']);
       allCfg.forEach(function (k) {
         if (keep.indexOf(k) < 0) GM_deleteValue(NS + 'cfg:' + k);
@@ -3372,33 +4984,124 @@ function __chloeWire(Shell) {
       // per-channel suffixes, so a reset left stale engageMode:<id> behind).
       frChannels.forEach(function (ch) { GM_deleteValue(NS + 'cfg:engageMode:' + ch); GM_deleteValue(NS + 'cfg:channelLang:' + ch); GM_deleteValue(NS + 'cfg:thoughtsFeed:' + ch); GM_deleteValue(NS + 'cfg:chanGate:' + ch); });
       eachEngine(function (e) { e.stop(); }); engines = {}; lastPoll = null;
-      bLog('[chloe] factory reset complete — all state and config cleared (token kept).');
+      bLog('[chloe] factory reset complete — all state and config cleared (token + bot identity kept).');
       return { ok: true };
     });
   }
 
+  // ---- storage report + GC (v172): what lives in GM storage, grouped, plus the
+  // explicit cleanup actions the panel's Storage & cleanup card drives. The report
+  // enumerates via GM_listValues when available (Tampermonkey) and falls back to the
+  // known per-channel key sets otherwise. Sizes are approximate (JSON-encoded bytes).
+  function storageGroupOf(s) {
+    if (s.indexOf('cfg:') === 0) return 'Settings (cfg)';
+    if (s.indexOf('arch:') === 0) return 'Archived user records + archive indexes';
+    if (s.indexOf(':u:') >= 0 || s.indexOf('u:') === 0) return 'User records (hot roster)';
+    if (s.indexOf('linkcache:') >= 0) return 'Link caches (metadata only — no image bytes)';
+    if (s.indexOf('news:') >= 0) return 'News state + queues';
+    if (s.indexOf('modlog') >= 0) return 'Mod logs';
+    if (s.indexOf('roster:index') >= 0) return 'Indexes';
+    return 'Other channel/ephemeral state';
+  }
+  function storageByteLen(v) {
+    try { if (typeof v === 'string') return v.length; var j = JSON.stringify(v); return j ? j.length : 0; } catch (e) { return 0; }
+  }
+  function storageReport() {
+    var groups = {}, totalKeys = 0, totalBytes = 0, listed = false;
+    function add(key) {
+      var s = String(key); if (s.indexOf(NS) !== 0) return;
+      var v = null; try { v = GM_getValue(s, null); } catch (e) {}
+      if (v == null) return;
+      var g = storageGroupOf(s.slice(NS.length)), b = storageByteLen(v);
+      if (!groups[g]) groups[g] = { name: g, keys: 0, bytes: 0 };
+      groups[g].keys++; groups[g].bytes += b; totalKeys++; totalBytes += b;
+    }
+    try {
+      if (typeof GM_listValues === 'function') { var ks = GM_listValues(); if (Array.isArray(ks) && ks.length) { listed = true; ks.forEach(add); } }
+    } catch (e) {}
+    if (!listed) {   // fallback: known keys per channel + roster/archive index contents
+      channelList().forEach(function (ch) {
+        var pfx = prefixFor(ch);
+        [pfx + 'roster:index', pfx + 'arch:index:' + ch, pfx + 'linkcache:' + ch, pfx + 'news:' + ch, pfx + 'modlog', pfx + 'cursor:' + ch].forEach(function (k) { add(NS + k); });
+        try { var idx = JSON.parse(GM_getValue(NS + pfx + 'roster:index', '[]')) || []; (Array.isArray(idx) ? idx : []).forEach(function (id) { add(NS + pfx + 'u:' + id); }); } catch (e) {}
+        try { var aidx = JSON.parse(GM_getValue(NS + pfx + 'arch:index:' + ch, '[]')) || []; (Array.isArray(aidx) ? aidx : []).forEach(function (id) { add(NS + pfx + 'arch:' + ch + ':u:' + id); }); } catch (e) {}
+      });
+    }
+    var groupList = Object.keys(groups).map(function (g) { return groups[g]; }).sort(function (a, b) { return b.bytes - a.bytes; });
+    var engs = []; try { engs = ensureEngines() || []; } catch (e) {}
+    return Promise.all(engs.map(function (e) { return (e && typeof e.storageDiag === 'function') ? Promise.resolve().then(function () { return e.storageDiag(); }).then(function (d) { return d; }, function () { return null; }) : Promise.resolve(null); })).then(function (diags) {
+      return { ok: true, value: { listed: listed, totalKeys: totalKeys, totalBytes: totalBytes, groups: groupList, engines: diags.filter(Boolean), at: Date.now() } };
+    });
+  }
+  function storageGc(action, args) {
+    args = args || {};
+    var engs = []; try { engs = ensureEngines() || []; } catch (e) {}
+    function onEngines(fn) {
+      if (!engs.length) return Promise.resolve({ ok: false, reason: 'no channel engines (set a channel first)' });
+      return Promise.all(engs.map(function (e, i) {
+        return Promise.resolve().then(function () { return fn(e); }).then(function (r) { return { channel: String((e && e.channelId) || (args.channelId) || i), result: r }; }, function (err) { return { channel: String(i), error: String((err && err.message) || err) }; });
+      })).then(function (results) { return { ok: true, value: { action: action, results: results } }; });
+    }
+    switch (action) {
+      case 'linkcache-prune': return onEngines(function (e) { return e.pruneLinkCacheNow(); });
+      case 'linkcache-clear': return onEngines(function (e) { return e.clearLinkCache(); });
+      case 'news-prune': return onEngines(function (e) { return e.gcNewsState(); });
+      case 'archive-drop-old': {
+        var days = Math.round(Number(args.maxAgeDays));
+        if (!isFinite(days) || days < 30) days = 180; if (days > 3650) days = 3650;
+        return onEngines(function (e) { return e.gcArchive(days * 86400000); });
+      }
+      case 'modlog-clear': {   // no in-memory modlog cache in the engine (read-modify-write per append), so a GM delete is final; this also resets the hash chain
+        var n = 0;
+        channelList().forEach(function (ch) { try { GM_deleteValue(NS + prefixFor(ch) + 'modlog'); n++; } catch (e) {} });
+        return Promise.resolve({ ok: true, value: { action: action, channels: n } });
+      }
+      case 'docs-clear': {   // v176: wipe the IndexedDB doc store (every user) + engine fallback buckets
+        return DOC_STORE_IDB.clearAll().then(function (cleared) {
+          return onEngines(function (e) { return (typeof e.clearAllDocs === 'function') ? e.clearAllDocs() : { ok: false, reason: 'engine too old for docs clear' }; }).then(function (r) {
+            return { ok: true, value: { action: action, idbCleared: cleared, engines: (r.value && r.value.results) || [] } };
+          });
+        }, function (e) { return { ok: false, reason: 'doc store clear failed: ' + ((e && e.message) || e) }; });
+      }
+      default: return Promise.resolve({ ok: false, reason: 'unknown storage action "' + action + '"' });
+    }
+  }
   // ---- export: collect all known GM keys into a snapshot object ----------------------
   // v0.90.18: single source of truth for which cfg keys may cross the backup boundary.
   // exportState writes exactly these; sanitizeImport (below) accepts exactly these —
   // nothing else, notably never the token. One list so the two can never drift apart.
   var BACKUP_CFG_KEYS = [
       'botUserId','botName','botAliases','botRoleIds','channelId','channels','dmChannels','addressMode','engageMode',
-      'volunteer','greet','backfill','memberCheck','image','imageQueueMax','imageMemory','imageEnhanceOffer','ackReactions','singleParagraph','toolsEnabled','converseEngine','trustHardening','bondLadder','judgeReactions','volunteerProbability','volunteerWhitelistOnly','volunteerWhitelist',
+      'volunteer','greet','backfill','memberCheck','image','imageQueueMax','imageMemory','imageEnhanceOffer','ackReactions','singleParagraph','toolsEnabled','linkLookupPrefetch','linkImageVision','converseEngine','judgeReactions','volunteerProbability','volunteerWhitelistOnly','volunteerWhitelist',
       'lullFiller','checkins','lullPatienceMs','lullMinGapMs','checkinMinInteractions',
-      'checkinAbsenceMs','checkinPerUserGapMs','checkinGapMs','checkinFavorites','checkinBlacklist','checkinPing','egressObserve','replyReference','longTextImage','modlogCats','cmdMatrix','cmdCooldownMode','counting',
+      'checkinAbsenceMs','checkinPerUserGapMs','checkinGapMs','checkinFavorites','checkinBlacklist','checkinPing','egressObserve','replyReference','longTextImage','modlogCats','requireReason','cmdMatrix','cmdCooldownMode','counting',
       'factMemory','moodAware','channelSummary','adaptivePace',
       'workingMemory','idleDeliberation','attentionManager','selfKnowledge','cleanOutput',
       'translate','deviceTime','exactTokens','episodeGraph','idleConsolidation','goalObjects',
-      'reflection','episodicMemory','relationshipTrust','ownAffect','proceduralModes',
-      'reactionSummon','hamRadio','autoMod','autoModRules','linkAllow','inviteBlock','karma','starboard','commandPrefixes','beats','procRules','newsFeeds','newsPrompt','newsPodcastPrompt','newsPostTemplate','greetPrompt','lullPrompt','checkinPrompt','recapPrompt','newsInContext','newsReview',
+      'reflection','episodicMemory','ownAffect','proceduralModes',
+      'reactionSummon','hamRadio','autoMod','autoModRules','linkAllow','inviteBlock','karma','starboard','commandPrefixes','beats','procRules','newsFeeds','newsPrompt','newsPodcastPrompt','newsPostTemplate','greetPrompt','lullPrompt','checkinPrompt','recapPrompt','newsInContext','newsReview','newsEnrichMeta','linkPrefetchWeb','bgTasks','docMemory',
       'actPolicy','actGrants',
       'modList','serverMemberCount','timeAware','timezoneOffsetMins','personality','laneBudgets',
       'character','personaAnchor','noticeText','dmReplies','dmSessions','poolSize',
       'sendBudgetMs','sendMinGapMs','requestTokenBudget','typingRefreshMs','pollBusyCeilMs',
-      'spawnBackoffMs','strikeDecayMs','strikeLadder','queenDeadAfterMs','archiveStale',
+      'spawnBackoffMs','strikeDecayMs','strikeLadder','warnCfg','antiRaid','queenDeadAfterMs','archiveStale',
       'reactionTracking','reactionAutoHighlight','gate:emoji','gate:pings','gate:everyone',
       'gate:links','gate:channelLinks','autoResume','todoMaxPerUser','todoTextMax'
     ];
+  // ---- R3: anti-raid config normalizer (wiring-side; mirrors engine setAntiRaid
+  // strictness so onPoll/sanitize/dispatch agree on one shape). Returns the
+  // clean object or null when the input is not a salvageable antiRaid value.
+  function cleanAntiRaidCfg(v) {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+    var ms = (v.mentionSpam && typeof v.mentionSpam === 'object' && !Array.isArray(v.mentionSpam)) ? v.mentionSpam : {};
+    function lvl(x, dflt) { var n = Math.floor(Number(x)); if (!isFinite(n) || n < 0) return dflt; return Math.min(n, 50); }
+    var out = { mentionSpam: { warn: lvl(ms.warn, 5), timeout: lvl(ms.timeout, 10), softban: lvl(ms.softban, 0) }, deleteRepeats: -1, deleteDelayMs: 0 };
+    var r = Math.floor(Number(v.deleteRepeats));
+    if (r === -1 || (r >= 2 && r <= 10)) out.deleteRepeats = r;
+    var d = Number(v.deleteDelayMs);
+    if (isFinite(d) && d >= 0) out.deleteDelayMs = Math.min(Math.round(d), 300000);
+    return out;
+  }
   // AV-R4: tolerant backup key match — snake_case imports map to the canonical
   // camelCase BACKUP_CFG_KEYS entry (hand-written or older-snake backups keep
   // restoring). Unknown keys still drop (reported in dropped, never imported).
@@ -3466,7 +5169,8 @@ function __chloeWire(Shell) {
        'afk:'+ch,'highlights:'+ch,'quotes:'+ch,'karma:'+ch,'starboard:'+ch,'reports:'+ch,'reacttally:'+ch,'lull:'+ch,'checkins:'+ch,
        'beats:lastrun:'+ch,'modlog','chansum:'+ch,'epi:'+ch,'affect:'+ch,'work:'+ch,'news:'+ch,
        'delib:'+ch,'procmode:'+ch,'charmem','goals','consolidate:'+ch,'backfill:'+ch,'selfintents:'+ch,'ownlines:'+ch,'feedback:'+ch,'todos:'+ch,'skills:'+ch,
-       'games:'+ch,'wordle:'+ch,'wordlestats:'+ch,'counting:'+ch,'giveaway:'+ch,'ticket:'+ch,'quip:'+ch,'blather:'+ch,'airlock:'+ch,'actlog:'+ch,'aipass:'+ch,'thoughtcard:cmd','thoughtcard:feed','watch:'+ch
+       'games:'+ch,'wordle:'+ch,'wordlestats:'+ch,'counting:'+ch,'giveaway:'+ch,'tempban:'+ch,'quip:'+ch,'blather:'+ch,'airlock:'+ch,'actlog:'+ch,'aipass:'+ch,'thoughtcard:cmd','thoughtcard:feed','watch:'+ch,
+        'alias:'+ch,'skillgate:'+ch,'switch:'+ch   // R4: alias map + skill gates ride export (store-direct, engine cleans on read)
       ].forEach(function (k) { var v = GM_getValue(NS + pfx + k, null); if (v != null) chData[k] = v; });
       channels[ch] = chData;
     });
@@ -3487,8 +5191,8 @@ function __chloeWire(Shell) {
   var IMPORT_CH_PREFIX = ['cursor:', 'speaker:ring:', 'rhythm:', 'mood:', 'intent:', 'reminders:',
     'afk:', 'highlights:', 'quotes:', 'karma:', 'starboard:', 'reports:', 'reacttally:', 'lull:', 'checkins:', 'beats:lastrun:', 'chansum:',
     'epi:', 'affect:', 'work:', 'delib:', 'procmode:', 'consolidate:', 'backfill:', 'news:',
-    'selfintents:', 'ownlines:', 'feedback:', 'todos:', 'skills:',
-    'games:', 'wordle:', 'wordlestats:', 'counting:', 'giveaway:', 'ticket:', 'quip:', 'blather:', 'airlock:', 'actlog:', 'aipass:', 'thoughtcard:', 'watch:'];
+    'selfintents:', 'ownlines:', 'feedback:', 'todos:', 'skills:', 'switch:',
+    'games:', 'wordle:', 'wordlestats:', 'counting:', 'giveaway:', 'tempban:', 'ticket:', 'quip:', 'blather:', 'airlock:', 'actlog:', 'aipass:', 'thoughtcard:', 'watch:', 'alias:', 'skillgate:'];
   function importKeyOk(k) {
     if (IMPORT_CH_EXACT.indexOf(k) >= 0) return true;
     for (var i = 0; i < IMPORT_CH_PREFIX.length; i++) { if (k.indexOf(IMPORT_CH_PREFIX[i]) === 0) return true; }
@@ -3644,6 +5348,9 @@ function __chloeWire(Shell) {
       if (k === 'newsPrompt' || k === 'newsPodcastPrompt') { if (v == null) cfg[k] = null; else if (typeof v === 'string' && v.length <= 2000) cfg[k] = v; else dropped.push('cfg:' + k); return; }
       if (k === 'newsPostTemplate') { if (v == null) cfg[k] = null; else if (typeof v === 'string' && v.length <= 500) cfg[k] = v; else dropped.push('cfg:' + k); return; }
       if (k === 'greetPrompt' || k === 'lullPrompt' || k === 'checkinPrompt' || k === 'recapPrompt') { if (v == null) cfg[k] = null; else if (typeof v === 'string' && v.length <= 2000) cfg[k] = (!v.trim() ? null : v); else dropped.push('cfg:' + k); return; }
+      if (k === 'requireReason') { if (typeof v === 'boolean') cfg[k] = v; else dropped.push('cfg:' + k); return; }
+      if (k === 'warnCfg') { if (v && typeof v === 'object' && !Array.isArray(v)) { var __wc = { allowCustom: v.allowCustom === true, toggleDm: v.toggleDm !== false, showMod: v.showMod === true, warnChannel: (typeof v.warnChannel === 'string' && /^\d{15,25}$/.test(v.warnChannel)) ? v.warnChannel : null }; var __wk = Object.keys(v); if (__wk.length && (__wk.some(function (x) { return ['allowCustom','toggleDm','showMod','warnChannel'].indexOf(x) < 0; }) || (('allowCustom' in v) && typeof v.allowCustom !== 'boolean') || (('toggleDm' in v) && typeof v.toggleDm !== 'boolean') || (('showMod' in v) && typeof v.showMod !== 'boolean'))) dropped.push('cfg:' + k); else cfg[k] = __wc; } else dropped.push('cfg:' + k); return; }
+      if (k === 'antiRaid') { var __ar = cleanAntiRaidCfg(v); if (__ar) cfg[k] = __ar; else dropped.push('cfg:' + k); return; }
       cfg[k] = v;
     });
     var topLevel = {}, tls = (data && data.topLevel && typeof data.topLevel === 'object') ? data.topLevel : {};
@@ -3663,11 +5370,51 @@ function __chloeWire(Shell) {
         // snapshots (and hand-made ones) may carry the parsed array instead, which
         // the live store cannot read back — normalize on the way in.
         if ((k === 'roster:index' || /^arch:index:\d+$/.test(k)) && Array.isArray(cv)) cv = JSON.stringify(cv);
+        // R4/R7: alias map + skill gates + switch must be plain objects (arrays/junk drop;
+        // entry-level rot is cleaned by the engine on first read).
+        if ((k.indexOf('alias:') === 0 || k.indexOf('skillgate:') === 0 || k.indexOf('switch:') === 0) && (!cv || typeof cv !== 'object' || Array.isArray(cv))) { dropped.push(ch + ':' + k); return; }
         clean[k] = cv;
       });
       channels[ch] = clean;
     });
-    return { cfg: cfg, topLevel: topLevel, channels: channels, dropped: dropped };
+    // v176: saved docs ride the backup under `docs` (absent in pre-v176 backups). Strict shape
+    // firewall like every other import surface: snowflake userIds, kind allowlist, size caps,
+    // <=5000 docs; anything else drops (named in `dropped`). `hasDocs` distinguishes "backup
+    // carried a doc store (possibly empty)" from "old backup, leave the live store alone".
+    var docs = [], hasDocs = !!(data && Object.prototype.hasOwnProperty.call(data, 'docs'));
+    if (hasDocs) {
+      var srcDocs = Array.isArray(data.docs) ? data.docs : null;
+      if (!srcDocs) { dropped.push('docs:not-an-array'); hasDocs = false; }
+      else {
+        srcDocs.slice(0, 5000).forEach(function (d, di) {
+          function dropDoc(why) { dropped.push('docs[' + di + ']:' + why); }
+          if (!d || typeof d !== 'object' || Array.isArray(d)) { dropDoc('shape'); return; }
+          var id = String(d.id || ''), uid = String(d.userId || '');
+          if (!id || id.length > 80) { dropDoc('id'); return; }
+          if (!/^\d{15,25}$/.test(uid)) { dropDoc('userId'); return; }
+          var kind = String(d.kind || 'memory');
+          if (['memory', 'scratch', 'report'].indexOf(kind) < 0) { dropDoc('kind'); return; }
+          var body = (typeof d.body === 'string') ? d.body : '';
+          if (!body || body.length > 60000) { dropDoc('body'); return; }
+          var tags = [];
+          if (Array.isArray(d.tags)) d.tags.slice(0, 8).forEach(function (t) { var ct = String(t || '').toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 40); if (ct && tags.indexOf(ct) < 0) tags.push(ct); });
+          var cleanDoc = {
+            id: id, userId: uid,
+            channelId: String(d.channelId || '').slice(0, 40),
+            title: String(d.title || 'untitled doc').replace(/\s+/g, ' ').trim().slice(0, 120) || 'untitled doc',
+            kind: kind, body: body, tags: tags,
+            createdAt: (typeof d.createdAt === 'number' && isFinite(d.createdAt)) ? d.createdAt : 0,
+            updatedAt: (typeof d.updatedAt === 'number' && isFinite(d.updatedAt)) ? d.updatedAt : 0
+          };
+          if (typeof d.sourceTaskId === 'string' && d.sourceTaskId) cleanDoc.sourceTaskId = d.sourceTaskId.slice(0, 60);
+          if (typeof d.messageId === 'string' && d.messageId) cleanDoc.messageId = d.messageId.slice(0, 40);
+          if (typeof d.authorName === 'string' && d.authorName) cleanDoc.authorName = d.authorName.slice(0, 60);
+          docs.push(cleanDoc);
+        });
+        if (srcDocs.length > 5000) dropped.push('docs:truncated-at-5000');
+      }
+    }
+    return { cfg: cfg, topLevel: topLevel, channels: channels, dropped: dropped, docs: docs, hasDocs: hasDocs };
   }
 
   // ---- A2: import dry-run + admission quarantine -------------------------------
@@ -3745,7 +5492,7 @@ function __chloeWire(Shell) {
           if (cls2.quarantine[k]) nextQ[k] = cls2.quarantine[k];
           else if (Array.isArray(prevQ[k])) nextQ[k] = prevQ[k];
         });
-        try { GM_setValue(NS + QUARANTINE_STORE_KEY, nextQ); } catch (eQ) {}
+        try { GM_setValue(NS + QUARANTINE_STORE_KEY, nextQ); } catch (eQ) { noteSwallowed('quarantine write', eQ); }
       }
       // top-level keys
       var tl = clean.topLevel;
@@ -3762,7 +5509,28 @@ function __chloeWire(Shell) {
       if (qkinds.length) bLog('[chloe] import: held ' + qkinds.join(', ') + ' for review — release in the System tab (quarantine) or drop them');
       if (data._version && data._version !== VERSION) bLog('[chloe] import: backup is v' + data._version + ', bridge is v' + VERSION + ' — proceeding with sanitized data; re-check settings if anything looks off');
       bLog('[chloe] state imported from backup (v' + (data._version || '?') + ', exported ' + (data._exported || '?') + '). Restart to apply.');
-      return Promise.resolve({ ok: true, value: { version: data._version, exported: data._exported, dropped: clean.dropped.length, quarantined: qkinds, quarantine: quarantineSummary() } });
+      var finalValue = { version: data._version, exported: data._exported, dropped: clean.dropped.length, quarantined: qkinds, quarantine: quarantineSummary() };
+      if (!clean.hasDocs) return Promise.resolve({ ok: true, value: finalValue });   // pre-v176 backup: live doc store untouched
+      // v176: the backup carried a doc store — replace wholesale (clear, then re-put; each put
+      // rebuilds that doc's token rows). Failures degrade to docsImported:null + a log line,
+      // never a failed import (the GM restore above already landed).
+      return DOC_STORE_IDB.clearAll().then(function () {
+        var chain = Promise.resolve(0);
+        (clean.docs || []).forEach(function (d) {
+          chain = chain.then(function (n) {
+            return DOC_STORE_IDB.put(d).then(function () { return n + 1; }, function () { return n; });
+          });
+        });
+        return chain.then(function (n2) {
+          finalValue.docsImported = n2;
+          bLog('[chloe] import: restored ' + n2 + ' saved doc(s) into the doc store.');
+          return { ok: true, value: finalValue };
+        });
+      }, function (e) {
+        finalValue.docsImported = null;
+        bLog('[chloe] import: doc-store restore failed (' + ((e && e.message) || e) + ') — IndexedDB unavailable here; saved docs were NOT restored.');
+        return { ok: true, value: finalValue };
+      });
     } catch (err) {
       return Promise.resolve({ ok: false, reason: 'import failed: ' + (err && err.message) });
     }
@@ -3771,18 +5539,19 @@ function __chloeWire(Shell) {
   // Warm the exact tokenizer in the background so the first reply is already precise.
   if (cfgGet('exactTokens', true)) { try { tokLoader.preload(); } catch (e) {} }
 
-  console.log('[chloe-wiring ' + VERSION + '] wired as ' + TAB_ROLE + '. token set:', hasToken(),
+  console.log('[chloe-wiring ' + VERSION + '] wired as ' + RUN_MODE + '. token set:', hasToken(),
     '| channel set:', !!cfgGet('channelId', ''));
 
   function shutdown() {
-    try { if (tickTimer) clearInterval(tickTimer); } catch (e) {}
     try { if (helloTimer) clearInterval(helloTimer); } catch (e) {}
+    try { if (gatewayClient) gatewayClient.stop(); } catch (e) {}
     try { eachEngine(function (e) { e.stop(); }); } catch (e) {}
+    try { window.removeEventListener('pagehide', onTabPageHide); } catch (e) {}
   }
   return {
     onPanelEvent: onPanelEvent,
     shutdown: shutdown,
-    getRole: function () { return TAB_ROLE; },
+    getRole: function () { return RUN_MODE; },
     getVersion: function () { return VERSION; },
     promptToken: promptToken,
     resetState: resetState,
