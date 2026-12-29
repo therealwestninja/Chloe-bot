@@ -27,7 +27,7 @@
  *   1. the userscript privileges the engine needs (GM_* grants, @connect hosts),
  *   2. the control-link listener (LINKWIN postMessage, same origin gate as before),
  *   3. __hello / __installEngine: the panel asks what engine is installed and pushes
- *      the engine bundle (engine.js + tabbridge.js + wiring.js) when it is missing
+ *      the engine bundle (engine.js + wiring.js) when it is missing
  *      or stale; the bundle is cached in GM storage so it survives reloads,
  *   4. boot-from-cache + menu delegates.
  *
@@ -47,7 +47,6 @@
   // #14: some userscript managers sandbox `window` so the page's postMessages miss a
   // listener bound on the sandbox window. unsafeWindow is the real page window.
   var LINKWIN = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
-  var TAB_ROLE = (/chloe-worker/.test(location.hash || '')) ? 'worker' : 'queen';
 
   var Wiring = null;          // return of __chloeWire(Shell)
   var engineVersion = null;   // bundle version string (from the bundle header)
@@ -82,13 +81,13 @@
     try {
       if (Wiring && typeof Wiring.shutdown === 'function') { try { Wiring.shutdown(); } catch (e) {} }
       Wiring = null; engineVersion = null;
-      Wiring = wireFn({ LINKWIN: LINKWIN, tabRole: TAB_ROLE, engineVersion: version });
+      Wiring = wireFn({ LINKWIN: LINKWIN, engineVersion: version });
       if (!Wiring || typeof Wiring.onPanelEvent !== 'function') { Wiring = null; return { ok: false, reason: 'wiring boot failed' }; }
       engineVersion = version;
       try { GM_setValue(BUNDLE_KEY, { version: version, source: source }); }
       catch (e) { try { console.log('[chloe-shell] bundle cache write failed (quota?): ' + (e && e.message)); } catch (e2) {} }
-      try { console.log('[chloe-shell] engine ' + version + ' installed as ' + TAB_ROLE); } catch (e) {}
-      return { ok: true, value: { engine: version, role: (typeof Wiring.getRole === 'function') ? Wiring.getRole() : TAB_ROLE } };
+      try { console.log('[chloe-shell] engine ' + version + ' installed'); } catch (e) {}
+      return { ok: true, value: { engine: version, role: (typeof Wiring.getRole === 'function') ? Wiring.getRole() : 'single' } };
     } catch (e) {
       Wiring = null; engineVersion = null;
       return { ok: false, reason: 'install failed: ' + (e && e.message) };
@@ -118,7 +117,7 @@
     var nonce = d.nonce, source = ev.source, origin = ev.origin;
     function res(obj) { obj = obj || {}; obj.__chloe = 1; obj.kind = 'res'; obj.nonce = nonce; sendRes(source, origin, obj); }
     if (d.cmd === '__hello') {
-      res({ ok: true, value: { shell: SHELL_VERSION, engine: engineVersion, role: (Wiring && Wiring.getRole) ? Wiring.getRole() : TAB_ROLE } });
+      res({ ok: true, value: { shell: SHELL_VERSION, engine: engineVersion, role: (Wiring && Wiring.getRole) ? Wiring.getRole() : 'single' } });
       return;
     }
     if (d.cmd === '__installEngine') {
@@ -140,5 +139,5 @@
   });
 
   bootFromCache();
-  try { console.log('[chloe-shell ' + SHELL_VERSION + '] loaded as ' + TAB_ROLE + ', engine: ' + (engineVersion || 'none (panel will push)')); } catch (e) {}
+  try { console.log('[chloe-shell ' + SHELL_VERSION + '] loaded, engine: ' + (engineVersion || 'none (panel will push)')); } catch (e) {}
 })();
