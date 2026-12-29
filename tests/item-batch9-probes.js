@@ -12,7 +12,7 @@ const snapPub = CHANSTATE.pub.slice(), snapDms = CHANSTATE.dms.slice();
 const snapLabels = Object.assign({}, chanLabels);
 const snapDirty = chanDirty;
 function chanIds() { return [...document.querySelectorAll('#chanList .chanrow')].map(r => r.getAttribute('data-id')); }
-const CHKS = ['affectChk','deferredIntentsChk','contradictionChk','convMemChk','feedbackChk','semanticChk','userModelChk','attentionChk','autoModChk','chansumChk','checkinChk','dmChk','epiChk','factChk','greetChk','imageChk','imageEnhanceChk','imageMemoryChk','lullChk','memChk','moodChk','procChk','reflectChk','selfKnowChk','spChk','summonChk','trustChk','volChk','ackChk','goalChk','sleepChk','paceChk','epiGraphChk','timeChk','deviceTimeChk','workChk','delibChk','toolsChk','gate_emoji','gate_pings','gate_everyone','gate_links','gate_channelLinks'];
+const CHKS = ['affectChk','contradictionChk','convMemChk','feedbackChk','semanticChk','userModelChk','attentionChk','autoModChk','chansumChk','checkinChk','dmChk','epiChk','factChk','greetChk','imageChk','imageEnhanceChk','imageMemoryChk','lullChk','memChk','moodChk','procChk','reflectChk','selfKnowChk','spChk','summonChk','trustChk','volChk','ackChk','goalChk','sleepChk','paceChk','epiGraphChk','timeChk','deviceTimeChk','workChk','delibChk','toolsChk','gate_emoji','gate_pings','gate_everyone','gate_links','gate_channelLinks'];
 const beforeChk = {}; CHKS.forEach(id => { const el = byId(id); beforeChk[id] = el ? el.checked : null; });
 const STRIP = ['runDot','runTxt','sb_run_dot','sb_run','verTxt','tokTxt','botTxt','sb_brain','pollTxt'];
 const beforeStrip = {}; STRIP.forEach(id => { const el = byId(id); beforeStrip[id] = el ? { t: el.textContent, c: el.className } : null; });
@@ -42,15 +42,15 @@ try {
   // B9-1 — chan dirty: pending add survives the server merge (open Setup first so focus/add take)
   byId('tab_setup').click();
   chanDirty = false;
-  byId('chanAddInput').value = '99999999999999991'; byId('chanAddType').value = 'pub';
+  byId('chanAddInput').value = '99999999999999991';   // v184: chanAddType select removed (Setup adder is pub-only)
   byId('chanAddBtn').click();
   try { applyStatus({ running: false, channelId: 'srv1' }); ck('B9-1-chan-dirty', chanIds().indexOf('99999999999999991') >= 0 && chanDirty === true, 'pending row kept: ' + chanIds().join(',')); } catch (e) { ck('B9-1-chan-dirty', false, 'threw'); }
   // B9-2 — chan clean: server list applied (pending gone)
   chanDirty = false;
   try { applyStatus({ running: false, channelId: 'srv1', publicChannels: ['srv1'], dmChannels: [] }); ck('B9-2-chan-clean', JSON.stringify(CHANSTATE.pub) === '["srv1"]' && JSON.stringify(CHANSTATE.dms) === '[]', 'pub=' + CHANSTATE.pub.join(',') + ' dms=' + CHANSTATE.dms.join(',')); } catch (e) { ck('B9-2-chan-clean', false, 'threw'); }
-  // B9-3 — dm dirty skipped, then clean applied
-  byId('chanAddInput').value = '88888888888888888'; byId('chanAddType').value = 'dm';
-  byId('chanAddBtn').click();
+  // B9-3 — dm dirty skipped, then clean applied (DM-1 moved DM adds to the
+  // People tile, so the draft is staged state-direct instead of via the adder)
+  CHANSTATE.dms = ['88888888888888888']; chanDirty = true; renderChanList();
   try { applyStatus({ running: false, dmChannels: ['d1'] }); ck('B9-3-dm-dirty', JSON.stringify(CHANSTATE.dms) === '["88888888888888888"]', 'dm draft kept: ' + CHANSTATE.dms.join(',')); } catch (e) { ck('B9-3-dm-dirty', false, 'threw'); }
   chanDirty = false;
   try { applyStatus({ running: false, channelId: 'srv1', dmChannels: ['d1'] }); ck('B9-3b-dm-clean', JSON.stringify(CHANSTATE.dms) === '["d1"]', 'dm merged: ' + CHANSTATE.dms.join(',')); } catch (e) { ck('B9-3b-dm-clean', false, 'threw'); }
@@ -68,7 +68,7 @@ try {
   try { delete boxDirty.tzOffset; } catch (e) {}
   try { applyStatus({ running: false, timezoneOffsetMins: -480 }); ck('B9-5b-tz-clean', String(byId('tzOffset').value) === '-480', 'tz applied: ' + byId('tzOffset').value); } catch (e) { ck('B9-5b-tz-clean', false, 'threw'); }
   // B9-6 — save-clear mechanics: dirty skips; cleared flag (as save success sets) applies
-  byId('chanAddInput').value = '77777777777777777'; byId('chanAddType').value = 'pub';
+  byId('chanAddInput').value = '77777777777777777';
   byId('chanAddBtn').click();
   try { applyStatus({ running: false, channelId: 'srv1' }); } catch (e) {}
   const skipped = chanIds().indexOf('77777777777777777') >= 0;

@@ -22,7 +22,9 @@ try {
   ck('R0-keys', REACH_KEYS.every(k => k in v0), 'all 8 keys present: ' + REACH_KEYS.map(k => k + '=' + JSON.stringify(v0[k])).join(', '));
   ck('R0-shapes', ['lullPatienceMs', 'lullMinGapMs', 'checkinAbsenceMs', 'checkinPerUserGapMs', 'checkinGapMs'].every(k => isFinite(v0[k])) && isFinite(v0.checkinMinInteractions) && Array.isArray(v0.checkinFavorites) && Array.isArray(v0.checkinBlacklist), 'numbers finite, lists arrays');
 
-  // R1 — panel: settings visible, controls match status
+  // R1 — panel: settings visible, controls match status (repaint first: earlier
+  // suites drive synthetic keyless statuses and don't repaint reachout on restore)
+  try { applyReachoutStatus(v0); } catch (e) {}
   ck('R1-visible', !!(byId('reachoutSettings') && !byId('reachoutSettings').hidden), 'settings block shown');
   ck('R1-note', !!(byId('reachoutEngineNote') && byId('reachoutEngineNote').hidden), 'engine note hidden');
   const selMatch = [['lullPatienceSel', 'lullPatienceMs'], ['lullGapSel', 'lullMinGapMs'], ['checkinAbsenceSel', 'checkinAbsenceMs'], ['checkinGapSel', 'checkinGapMs'], ['checkinPerUserSel', 'checkinPerUserGapMs']];

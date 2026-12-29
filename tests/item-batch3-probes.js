@@ -27,15 +27,20 @@ try {
   byId('autoModRules').value = incoming;
   try { applyStatus({ running: false, autoModRules: [{ a: 3 }] }); ck('B3-3-converge', byId('autoModRules').value === incoming && lastApplied.autoMod === incoming, 'converged + recorded'); } catch (e) { ck('B3-3-converge', false, 'threw'); }
   // B3-4 — focused box skipped even when it differs from everything (open its tab first:
-  // focus() is a no-op inside a display:none pane, same as for a real user).
+  // focus() is a no-op inside a display:none pane, same as for a real user;
+  // and unfold its tile first — a factory-folded/collapsed tile hides the box too).
   const tabBefore = document.querySelector('.tab.active') ? document.querySelector('.tab.active').id : null;
   byId('tab_behavior').click();
+  const beatsTileB3 = byId('beatsBox') && byId('beatsBox').closest ? byId('beatsBox').closest('.tile') : null;
+  const beatsWasCollapsed = !!(beatsTileB3 && beatsTileB3.hasAttribute('data-collapsed'));
+  if (beatsWasCollapsed) { try { const cbB3 = beatsTileB3.querySelector('.collapseBtn'); if (cbB3) cbB3.click(); } catch (e) {} }
   byId('beatsBox').value = 'FOCUSED DRAFT';
   try { delete lastApplied.beats; } catch (e) {}
   byId('beatsBox').focus();
   const focusTook = document.activeElement === byId('beatsBox');
   try { applyStatus({ running: false, beats: [{ b: 9 }] }); ck('B3-4-focused-skip', focusTook && byId('beatsBox').value === 'FOCUSED DRAFT', focusTook ? 'focused box untouched' : 'PROBE INVALID: focus did not take'); } catch (e) { ck('B3-4-focused-skip', false, 'threw'); }
   try { byId('beatsBox').blur(); } catch (e) {}
+  try { if (beatsWasCollapsed && beatsTileB3) { const cbB3b = beatsTileB3.querySelector('.collapseBtn'); if (cbB3b) cbB3b.click(); } } catch (e) {}
   try { if (tabBefore && byId(tabBefore)) byId(tabBefore).click(); } catch (e) {}
   // B3-5 — absent field leaves box alone (even invalid content)
   byId('beatsBox').value = 'STALE DRAFT';

@@ -1,11 +1,12 @@
 // Tile arrange probes — order/width persistence + arrange mode. No CDN needed
 // (drag-library load is best-effort and NOT asserted). Restores layout store,
-// DOM order/classes, arrange mode, and timeline.
+// fold store + fold state, DOM order/classes, arrange mode, and timeline.
 // Run: page_eval {path:"src/tests/item-tiles-probes.js"}. Returns {pass, checks}.
 const checks = [];
 function ck(id, ok, detail) { checks.push({ id, ok: !!ok, detail: String(detail || '') }); if (!ok) { try { console.error('[wire:TILES]', id, detail); } catch (e) {} } }
 function byId(id) { return document.getElementById(id); }
 const storeBk = localStorage.getItem('chloe.tiles.v1');
+const foldBk = localStorage.getItem('chloe.tiles.folded.v1');
 const feedEl = byId('chatLog');
 const feedBk = feedEl ? feedEl.innerHTML : null;
 const linesBk = (typeof debugLines !== 'undefined') ? debugLines.slice() : null;
@@ -13,6 +14,18 @@ const wasArranging = document.body.classList.contains('arranging');
 function restore() {
   try { if (storeBk === null) localStorage.removeItem('chloe.tiles.v1'); else localStorage.setItem('chloe.tiles.v1', storeBk); } catch (e) {}
   try { applyTileLayout(); } catch (e) {}
+  try {
+    if (foldBk === null) localStorage.removeItem('chloe.tiles.folded.v1');
+    else localStorage.setItem('chloe.tiles.folded.v1', foldBk);
+    var fs = JSON.parse(foldBk || '{}');
+    [...document.querySelectorAll('.tiles .tile')].forEach(function (t) {
+      var box = t.parentElement, pane = box ? box.closest('.pane') : null;
+      var on = !!(pane && fs[pane.id] && fs[pane.id][tileKey(t)]);
+      if (on) t.setAttribute('data-collapsed', '1'); else t.removeAttribute('data-collapsed');
+      if (t.foldBtn) t.foldBtn.textContent = on ? '+' : '–';
+    });
+    paintFoldAllBtn();
+  } catch (e) {}
   try { if (!wasArranging && arranging) setArranging(false); } catch (e) {}
   try { if (feedEl && feedBk !== null) feedEl.innerHTML = feedBk; } catch (e) {}
   try { if (typeof debugLines !== 'undefined' && linesBk) { debugLines.length = 0; Array.prototype.push.apply(debugLines, linesBk); } } catch (e) {}

@@ -28,10 +28,12 @@ try {
   // C0 — old textareas gone, CRUD nodes present (setup pane must be visible for focus legs)
   byId('tab_setup').click();
   ck('C0-crud-nodes', !byId('channelsBox') && !byId('dmChannelsBox') && !!byId('chanList') && !!byId('chanAddBtn') && !!byId('setChannelsBtn'), 'boxes gone, list+add+save present');
-  // C1 — render from synthetic status: primary badge, extra, DM badge
+  // C1 — render from synthetic status: primary + extra badges in Setup; the DM
+  // badge row lives in People (#dmChanList) since the v184 migration finished
   chanDirty = false;
   try { applyStatus({ running: false, channelId: 'srv1', publicChannels: ['srv1', 'srv2'], dmChannels: ['d1'] }); } catch (e) { ck('C1-render', false, 'threw'); }
-  ck('C1-render', JSON.stringify(chanIds()) === JSON.stringify(['srv1', 'srv2', 'd1']) && chanBadge('srv1') === 'primary' && chanBadge('srv2') === 'extra' && chanBadge('d1') === 'DM', 'rows=' + chanIds().join(','));
+  const dmBadge1 = (() => { const r = document.querySelector('#dmChanList .chanrow[data-id="d1"] .chantype'); return r ? r.textContent : null; })();
+  ck('C1-render', JSON.stringify(chanIds()) === JSON.stringify(['srv1', 'srv2']) && chanBadge('srv1') === 'primary' && chanBadge('srv2') === 'extra' && dmBadge1 === 'DM', 'rows=' + chanIds().join(',') + ' dmBadge=' + dmBadge1);
   // C2 — label edit lands in the map + dirties, no transport
   const lab1 = document.querySelector('#chanList .chanrow[data-id="srv1"] .chanlab');
   lab1.value = 'HQ'; lab1.dispatchEvent(new Event('input', { bubbles: true }));
@@ -54,23 +56,28 @@ try {
   try { applyStatus({ running: false, channelId: 'zz', publicChannels: ['zz'] }); } catch (e) {}
   ck('C6-focus-skip', focusTook && chanIds().indexOf('new1') >= 0 && document.activeElement === lab6, focusTook ? 'focused row kept + focus retained' : 'PROBE INVALID: focus did not take');
   try { lab6.blur(); } catch (e) {}
-  // C7 — add-row: valid public + DM ids land with the right badges
+  // C7 — add-row: valid public ids land with extra badges (DM-1 moved DM
+  // management to the People tile, so the Setup adder is pub-only by design)
   chanDirty = false;
-  byId('chanAddInput').value = '99999999999999991'; byId('chanAddType').value = 'pub'; byId('chanAddBtn').click();
-  byId('chanAddInput').value = '99999999999999992'; byId('chanAddType').value = 'dm'; byId('chanAddBtn').click();
-  ck('C7-add', chanIds().indexOf('99999999999999991') >= 0 && chanBadge('99999999999999992') === 'DM' && chanDirty === true && feedTail(4).join(' / ').includes('added'), 'added pub+dm: ' + chanIds().join(','));
+  byId('chanAddInput').value = '99999999999999991'; byId('chanAddBtn').click();
+  byId('chanAddInput').value = '99999999999999992'; byId('chanAddBtn').click();
+  ck('C7-add', chanIds().indexOf('99999999999999991') >= 0 && chanBadge('99999999999999992') === 'extra' && chanDirty === true && feedTail(4).join(' / ').includes('added'), 'added pub+pub: ' + chanIds().join(','));
   // C8 — add-row refuses a non-snowflake (S-002, no row, loud log)
-  byId('chanAddInput').value = 'abc'; byId('chanAddType').value = 'pub'; byId('chanAddBtn').click();
+  byId('chanAddInput').value = 'abc'; byId('chanAddBtn').click();
   ck('C8-add-bad', chanIds().indexOf('abc') < 0 && feedTail(3).join(' / ').includes('not a valid channel ID'), 'refused abc');
   // C9 — add-row refuses a duplicate (add a valid id, then add it again)
-  byId('chanAddInput').value = '99999999999999993'; byId('chanAddType').value = 'pub'; byId('chanAddBtn').click();
+  byId('chanAddInput').value = '99999999999999993'; byId('chanAddBtn').click();
   byId('chanAddInput').value = '99999999999999993'; byId('chanAddBtn').click();
   ck('C9-add-dup', chanIds().filter(id => id === '99999999999999993').length === 1 && feedTail(3).join(' / ').includes('already listed'), 'dup refused');
-  // C10 — remove drops the row + dirties
+  // C10 — remove drops the row + dirties (row options live behind edit)
+  var edit10 = chanRowBtn('99999999999999992', 'edit');
+  if (edit10) edit10.click();
   const rm = chanRowBtn('99999999999999992', 'remove');
   if (rm) rm.click();
-  ck('C10-remove', !!rm && chanIds().indexOf('99999999999999992') < 0 && feedTail(3).join(' / ').includes('removed'), 'dm row removed');
-  // C11 — make primary reorders (pub[0] moves, badge follows)
+  ck('C10-remove', !!rm && chanIds().indexOf('99999999999999992') < 0 && feedTail(3).join(' / ').includes('removed'), 'second pub row removed');
+  // C11 — make primary reorders (pub[0] moves, badge follows; behind edit)
+  var edit11 = chanRowBtn('99999999999999991', 'edit');
+  if (edit11) edit11.click();
   const mp = chanRowBtn('99999999999999991', 'make primary');
   if (mp) mp.click();
   ck('C11-make-primary', !!mp && CHANSTATE.pub[0] === '99999999999999991' && chanBadge('99999999999999991') === 'primary', 'pub=' + CHANSTATE.pub.join(','));

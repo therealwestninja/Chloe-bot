@@ -9,9 +9,11 @@ let beforeAdmin = null;
 try { beforeAdmin = localStorage.getItem('chloe.adminProfile.v1'); } catch (e) {}
 const realSeam = window.__chloeRespond;
 try {
-  // ACT1 — Activity is the first tab and the default-active pane
+  // ACT1 — Activity is the first tab and activates its pane (click first:
+  // suites run back-to-back and the entry tab is whatever the last suite left)
   const tabs = [...document.querySelectorAll('.tabs .tab')].map(t => t.id);
   ck('ACT1-first', tabs[0] === 'tab_activity', tabs.join(','));
+  byId('tab_activity').click();
   ck('ACT1-active', byId('tab_activity').classList.contains('active') && byId('pane_activity').classList.contains('active'), 'tab+pane active');
   // ACT2 — unified chat card: timeline + input + admin + chat tools all inside pane_activity
   ['chatCard', 'chatLog', 'chatInput', 'chatSendBtn', 'adminNameInput', 'adminDiscordInput', 'adminSaveBtn', 'adminNote', 'feedClearBtn', 'diagBtn', 'errBtn', 'rescueBtn', 'resetBtn', 'debugToggleChk'].forEach(id => ck('ACT2-' + id, !!byId(id), id));

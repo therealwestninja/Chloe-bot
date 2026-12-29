@@ -7,11 +7,12 @@
 // group and rides the generic TOGGLES table (populate + save), so the
 // `!chloe tools on|off` switch finally has a panel twin.
 // Run: page_eval {path:"src/tests/item-agent-probes.js"}. Returns {pass, checks}.
+// v146: convert job verb wired through hint/allowlist/groundLine/About (AG-20..23).
 const checks = [];
 function ck(id, ok, detail) { checks.push({ id, ok: !!ok, detail: String(detail || '') }); if (!ok) { try { console.error('[wire:AG]', id, detail); } catch (e) {} } }
 try {
   const liveSrc = [...document.querySelectorAll('script')].filter(s => { const t = (s.type || '').toLowerCase(); return t === '' || t.indexOf('javascript') >= 0 || t === 'module'; }).map(s => s.textContent || '').join('\n');
-  ck('AG-1-hint-verbs', liveSrc.indexOf('search, fetch, time and todos') >= 0 && liveSrc.indexOf('todo_add, todo_list, todo_done, todo_clear') >= 0, 'hint names fetch/time/todo_*');
+  ck('AG-1-hint-verbs', liveSrc.indexOf('summarize, recap, remindme, roster, search, fetch, time, roll, calc, convert, todos') >= 0 && liveSrc.indexOf('todo_add, todo_list, todo_done, todo_clear') >= 0, 'hint names fetch/time/todo_* + convert');
   ck('AG-1b-hint-pairing', liveSrc.indexOf('in the same reply and the page text comes back') >= 0, 'hint teaches same-reply search+fetch');
   ck('AG-1c-hint-discipline', liveSrc.indexOf('say you could not verify it rather than guessing') >= 0, 'hint: admit unverifiable');
   ck('AG-2-whitelist', liveSrc.indexOf("tverb === 'fetch'") >= 0 && liveSrc.indexOf("tverb === 'time'") >= 0 && liveSrc.indexOf("tverb === 'todo_add'") >= 0 && liveSrc.indexOf("tverb === 'todo_list'") >= 0 && liveSrc.indexOf("tverb === 'todo_done'") >= 0 && liveSrc.indexOf("tverb === 'todo_clear'") >= 0, 'all 6 new verbs whitelisted');
@@ -26,5 +27,13 @@ try {
   ck('AG-13-whitelist-round2', liveSrc.indexOf("tverb === 'almanac'") >= 0 && liveSrc.indexOf("tverb === 'roll'") >= 0, 'almanac+roll whitelisted');
   ck('AG-14-ground-lookup', liveSrc.indexOf("'Lookup'") >= 0 && liveSrc.indexOf("tr.verb === 'almanac'") >= 0, 'groundLine labels almanac');
   ck('AG-15-tools-checkbox', !!document.getElementById('toolsChk') && liveSrc.indexOf("['toolsChk', 'config.setToolsEnabled', 'toolsEnabled']") >= 0, 'toolsChk in DOM + TOGGLES (populate/save)');
+  ck('AG-16-hint-native', liveSrc.indexOf('Native Discord work goes through tools too') >= 0 && liveSrc.indexOf('tool: dpoll') >= 0 && liveSrc.indexOf('tool: thread') >= 0 && liveSrc.indexOf('tool: events') >= 0 && liveSrc.indexOf('tool: emotes') >= 0, 'hint teaches dpoll/thread/events/emotes');
+  ck('AG-17-whitelist-native', liveSrc.indexOf("tverb === 'dpoll'") >= 0 && liveSrc.indexOf("tverb === 'thread'") >= 0 && liveSrc.indexOf("tverb === 'events'") >= 0 && liveSrc.indexOf("tverb === 'emotes'") >= 0, 'all 4 native verbs whitelisted');
+  ck('AG-18-ground-native', liveSrc.indexOf("'Poll'") >= 0 && liveSrc.indexOf("'Thread'") >= 0 && liveSrc.indexOf("'Events'") >= 0 && liveSrc.indexOf("'Emoji'") >= 0, 'groundLine labels Poll/Thread/Events/Emoji');
+  ck('AG-19-native-degrade', !!document.getElementById('nativeToolsState') && liveSrc.indexOf('nativeToolsState') >= 0 && [...document.querySelectorAll('#pane_about summary')].some(function (s) { return (s.textContent || '').indexOf('Native tools') >= 0; }), 'degrade span + About R5 block present');
+  ck('AG-20-whitelist-convert', liveSrc.indexOf("tverb === 'convert'") >= 0, 'convert whitelisted panel-side');
+  ck('AG-21-hint-convert', liveSrc.indexOf('tool: convert') >= 0 && liveSrc.indexOf('"data":"SGVsbG8="') >= 0, 'hint teaches convert with base64 example');
+  ck('AG-22-ground-convert', liveSrc.indexOf("'Converted'") >= 0 && liveSrc.indexOf("tr.verb === 'convert'") >= 0, 'groundLine labels Converted');
+  ck('AG-23-about-convert', [...document.querySelectorAll('#pane_about summary')].some(function (s) { return (s.textContent || '').indexOf('Convert') >= 0; }), 'About Convert block present');
 } catch (e) { ck('AG-threw', false, String((e && e.message) || e)); }
 return { pass: checks.every(c => c.ok), checks };

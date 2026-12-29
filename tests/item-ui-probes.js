@@ -28,9 +28,9 @@ try {
   ck('U3-bodies', at.indexOf('!chloe remind 10m') >= 0 && at.indexOf('silent background passes') >= 0 && st.indexOf('How news sources work') >= 0, 'accordion bodies in DOM text');
   ck('U3b-probe-strings', ['Save channels', 'Backfill', 'Validate token', 'volunteer into conversations', 'reads text files', '3000 chars'].every(s => at.indexOf(s) >= 0), 'about-probe anchors intact');
 
-  // U4 — h2 stability (tileKey persistence): 52 h2s, converted tiles keep exact headings
+  // U4 — h2 stability (tileKey persistence): 56 h2s (55 + S2 slash card), converted tiles keep exact headings
   const h2s = [...document.querySelectorAll('.tiles .tile h2, .tile h2')].map(h => norm(h.textContent));
-  ck('U4-h2-count', document.querySelectorAll('h2').length === 52, document.querySelectorAll('h2').length + ' h2s');
+  ck('U4-h2-count', document.querySelectorAll('h2').length === 56, document.querySelectorAll('h2').length + ' h2s');
   ck('U4b-headings', h2s.includes('FAQ') && h2s.includes('Memory that earns its keep') && h2s.includes('News queue'), 'converted headings intact');
 
   // U5 — config accordions exist (6: activity tools, channels, newsvoice, skills, blacklist, tok)

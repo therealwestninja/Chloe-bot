@@ -32,7 +32,10 @@ try {
   const rows = (ml && ml.ok && Array.isArray(ml.value)) ? ml.value : null;
   if (rows && rows.length) {
     const chained = rows.filter(e => e && e.digest);
-    const displays = rows.filter(e => e && e.action && (e.name || e.targetId));
+    // Displayable = carries an action plus a human target or a readable reason.
+    // System rows (egress/conflict/sensitive-outbound/…) have no user target by
+    // design — their reason is the display text (Dependabot R-B egress onward).
+    const displays = rows.filter(e => e && e.action && (e.name || e.targetId || typeof e.reason === 'string' || e.action === 'reason-edit' || e.action === 'giverole'));
     ck('C2-rows', displays.length === rows.length, displays.length + '/' + rows.length + ' displayable');
     ck('C2-chain', chained.length > 0 || rows.every(e => !e.digest), chained.length + '/' + rows.length + ' carry digests');
   } else {
